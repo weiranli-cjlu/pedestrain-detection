@@ -16,6 +16,8 @@
 #include <QHeaderView>
 #include <QGridLayout>
 #include <QInputDialog>
+#include <QElapsedTimer>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -159,10 +161,21 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_paths(RuntimePa
     };
     connectProcess(m_trainProcess, "训练任务");
     connectProcess(m_quantizeProcess, "模型处理");
+    connectProcess(m_inferProcess, "Python 推理");
     connect(&m_trainProcess, &ProcessManager::structuredResult,
             this, &MainWindow::handleTrainResult);
     connect(&m_quantizeProcess, &ProcessManager::structuredResult,
             this, &MainWindow::handleModelResult);
+    connect(&m_inferProcess, &ProcessManager::structuredResult,
+            this, &MainWindow::handlePythonInferenceResult);
+    connect(&m_inferProcess, &ProcessManager::started, this, [this] {
+        m_inferButton->setEnabled(false);
+    });
+    connect(&m_inferProcess, &ProcessManager::finished, this, [this](bool ok, int) {
+        m_inferButton->setEnabled(true);
+        if (!ok && !m_pythonInferenceResultReceived)
+            QMessageBox::warning(this, "Python 推理失败", "推理进程执行失败，请查看系统日志。");
+    });
     connect(&m_trainProcess, &ProcessManager::finished, this, [this](bool ok, int) {
         QFile log(m_currentTrainLogPath);
         if (log.open(QIODevice::WriteOnly | QIODevice::Text))
@@ -441,8 +454,25 @@ QWidget *MainWindow::createQuantizePage()
 QWidget *MainWindow::createInferPage()
 {
     auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
-    layout->addWidget(new QLabel("<h2>C++ 图像推理</h2><span style='color:#94a0b5'>OpenCV DNN 加载 ONNX，执行预处理、NMS 与结果持久化</span>"));
-    layout->addWidget(pathRow("ONNX 模型",&m_inferModel,false,"ONNX (*.onnx)"));
+    m_inferDescription = new QLabel;
+    layout->addWidget(m_inferDescription);
+    auto *backendRow = new QHBoxLayout;
+    backendRow->addWidget(new QLabel("推理后端"));
+    m_inferBackend = new QComboBox;
+    m_inferBackend->addItem("C++ · OpenCV DNN", "cpp");
+    m_inferBackend->addItem("Python · Ultralytics", "python");
+    backendRow->addWidget(m_inferBackend);
+    backendRow->addStretch();
+    layout->addLayout(backendRow);
+    auto *modelRow = new QWidget;
+    auto *modelLayout = new QHBoxLayout(modelRow);
+    modelLayout->setContentsMargins(0, 0, 0, 0);
+    modelLayout->addWidget(new QLabel("推理模型"));
+    m_inferModel = new QLineEdit;
+    modelLayout->addWidget(m_inferModel, 1);
+    auto *modelBrowse = button("浏览…");
+    modelLayout->addWidget(modelBrowse);
+    layout->addWidget(modelRow);
     layout->addWidget(pathRow("待检测图片",&m_inferImage,false,"Images (*.jpg *.jpeg *.png *.bmp)"));
     auto *settings=new QHBoxLayout; m_confidence=new QDoubleSpinBox; m_confidence->setRange(.01,.99); m_confidence->setValue(.25); m_confidence->setSingleStep(.05);
     m_nms=new QDoubleSpinBox; m_nms->setRange(.01,.99); m_nms->setValue(.45); m_nms->setSingleStep(.05);
@@ -461,30 +491,165 @@ QWidget *MainWindow::createInferPage()
     connect(m_resultPreview,&ImagePreview::activated,this,[this]{
         openImageViewer("检测结果",m_resultPreview->image());
     });
+    auto updateBackendUi = [this] {
+        const bool python = m_inferBackend->currentData().toString() == "python";
+        m_inferDescription->setText(python
+            ? "<h2>Python 图像推理</h2><span style='color:#94a0b5'>Ultralytics 在 CPU 上加载 PT 或 ONNX，异步执行推理</span>"
+            : "<h2>C++ 图像推理</h2><span style='color:#94a0b5'>OpenCV DNN 加载 ONNX，执行预处理、NMS 与结果持久化</span>");
+    };
+    connect(m_inferBackend, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [updateBackendUi](int) { updateBackendUi(); });
+    connect(modelBrowse, &QPushButton::clicked, this, [this] {
+        const bool python = m_inferBackend->currentData().toString() == "python";
+        const QString filter = python
+            ? "YOLO 模型 (*.pt *.onnx)"
+            : "ONNX 模型 (*.onnx)";
+        const QString path = QFileDialog::getOpenFileName(
+            this, "选择推理模型", m_inferModel->text(), filter);
+        if (!path.isEmpty()) m_inferModel->setText(path);
+    });
+    updateBackendUi();
     connect(m_inferButton,&QPushButton::clicked,this,[this]{
         QString error; QImage image(m_inferImage->text());
         if(image.isNull()){ QMessageBox::warning(this,"图片无效","请选择可读取的图片"); return; }
         m_originalPreview->setImage(image);
         m_resultPreview->setImage({});
-        m_detector.setClassNames(classNames());
-        if(!m_detector.load(m_inferModel->text(),&error)){ QMessageBox::warning(this,"模型加载失败",error); return; }
-        QImage rendered; const auto detections=m_detector.detect(image,m_confidence->value(),m_nms->value(),&rendered,&error);
-        if(!error.isEmpty()){ QMessageBox::warning(this,"推理失败",error); return; }
-        m_resultPreview->setImage(rendered);
-        const QString resultDir=m_paths.resultsDir(); QDir().mkpath(resultDir);
-        const QString resultPath=QDir(resultDir).filePath(QFileInfo(m_inferImage->text()).completeBaseName()+"_"+QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")+".jpg");
-        rendered.save(resultPath);
-        const qint64 task=m_database.createInferenceTask(m_inferImage->text(),resultPath,m_inferModel->text(),&error);
-        m_resultTable->setRowCount(0);
-        for(const auto &d:detections){ const int row=m_resultTable->rowCount(); m_resultTable->insertRow(row);
-            const QStringList values={d.className,QString::number(d.confidence,'f',3),QString::number(d.box.x()),QString::number(d.box.y()),QString::number(d.box.width()),QString::number(d.box.height()),QFileInfo(m_inferModel->text()).fileName()};
-            for(int c=0;c<values.size();++c)m_resultTable->setItem(row,c,new QTableWidgetItem(values[c]));
-            QVariantMap map{{"classId",d.classId},{"className",d.className},{"confidence",d.confidence},{"x",d.box.x()},{"y",d.box.y()},{"w",d.box.width()},{"h",d.box.height()}};
-            m_database.addDetection(task,map,&error);
+        const QString backend = m_inferBackend->currentData().toString();
+        const QString suffix = QFileInfo(m_inferModel->text()).suffix().toLower();
+        if (backend == "cpp") {
+            if (suffix != "onnx") {
+                QMessageBox::warning(this, "模型格式不支持", "C++ 推理仅支持 ONNX 模型。");
+                return;
+            }
+            runCppInference(image);
+            return;
         }
-        appendLog(QString("推理完成：%1 个检测结果，已保存 %2").arg(detections.size()).arg(resultPath));
+        if (suffix != "pt" && suffix != "onnx") {
+            QMessageBox::warning(this, "模型格式不支持", "Python 推理仅支持 PT 和 ONNX 模型。");
+            return;
+        }
+        if (!validatePythonTask("infer_yolo.py",
+                                {m_inferModel->text(), m_inferImage->text()}, &error)) {
+            QMessageBox::warning(this, "无法开始推理", error);
+            return;
+        }
+        const QString resultDir=m_paths.resultsDir();
+        QDir().mkpath(resultDir);
+        const QString resultPath=QDir(resultDir).filePath(
+            QFileInfo(m_inferImage->text()).completeBaseName()+"_python_"+
+            QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss_zzz")+".jpg");
+        m_pythonInferenceResultReceived = false;
+        m_inferProcess.start("Python YOLO 推理", m_paths.uvProgram(),
+            {"run","python",m_paths.scriptPath("infer_yolo.py"),
+             "--model",m_inferModel->text(),"--image",m_inferImage->text(),
+             "--confidence",QString::number(m_confidence->value()),
+             "--nms",QString::number(m_nms->value()),"--output",resultPath},
+            m_paths.projectRoot(),pythonEnvironment());
     });
     return page;
+}
+
+void MainWindow::runCppInference(const QImage &image)
+{
+    QString error;
+    m_detector.setClassNames(classNames());
+    if (!m_detector.load(m_inferModel->text(), &error)) {
+        QMessageBox::warning(this, "模型加载失败", error);
+        return;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    QImage rendered;
+    const auto result = m_detector.detect(
+        image, m_confidence->value(), m_nms->value(), &rendered, &error);
+    const double elapsedMs = timer.nsecsElapsed() / 1000000.0;
+    if (!error.isEmpty()) {
+        QMessageBox::warning(this, "推理失败", error);
+        return;
+    }
+    const QString resultDir=m_paths.resultsDir();
+    QDir().mkpath(resultDir);
+    const QString resultPath=QDir(resultDir).filePath(
+        QFileInfo(m_inferImage->text()).completeBaseName()+"_cpp_"+
+        QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss_zzz")+".jpg");
+    if (!rendered.save(resultPath)) {
+        QMessageBox::warning(this, "结果保存失败", resultPath);
+        return;
+    }
+    QVector<QVariantMap> detections;
+    for (const auto &d : result)
+        detections.append({{"classId",d.classId},{"className",d.className},
+            {"confidence",d.confidence},{"x",d.box.x()},{"y",d.box.y()},
+            {"w",d.box.width()},{"h",d.box.height()}});
+    if (!showAndPersistInferenceResult(m_inferImage->text(), resultPath,
+            m_inferModel->text(), "cpp", elapsedMs, detections, &error))
+        QMessageBox::warning(this, "结果保存失败", error);
+}
+
+void MainWindow::handlePythonInferenceResult(const QJsonObject &result)
+{
+    m_pythonInferenceResultReceived = true;
+    if (result.value("status").toString() != "completed") {
+        QMessageBox::warning(this, "Python 推理失败", "脚本返回了无效状态。");
+        return;
+    }
+    QVector<QVariantMap> detections;
+    for (const QJsonValue &value : result.value("detections").toArray()) {
+        const QJsonObject item = value.toObject();
+        detections.append({
+            {"classId",item.value("class_id").toInt(-1)},
+            {"className",item.value("class_name").toString()},
+            {"confidence",item.value("confidence").toDouble()},
+            {"x",item.value("x").toInt()},{"y",item.value("y").toInt()},
+            {"w",item.value("w").toInt()},{"h",item.value("h").toInt()}
+        });
+    }
+    QString error;
+    if (!showAndPersistInferenceResult(
+            result.value("image_path").toString(),
+            result.value("result_path").toString(),
+            result.value("model_path").toString(),
+            "python", result.value("elapsed_ms").toDouble(),
+            detections, &error))
+        QMessageBox::warning(this, "Python 结果处理失败", error);
+}
+
+bool MainWindow::showAndPersistInferenceResult(
+    const QString &imagePath, const QString &resultPath, const QString &modelPath,
+    const QString &backend, double elapsedMs, const QVector<QVariantMap> &detections,
+    QString *error)
+{
+    const QImage rendered(resultPath);
+    if (rendered.isNull()) {
+        if (error) *error = "无法读取结果图片：" + resultPath;
+        return false;
+    }
+    const qint64 task = m_database.createInferenceTask(
+        imagePath, resultPath, modelPath, backend, elapsedMs, error);
+    if (task < 0) return false;
+    for (const QVariantMap &d : detections) {
+        if (!m_database.addDetection(task, d, error))
+            return false;
+    }
+    m_resultPreview->setImage(rendered);
+    m_resultTable->setRowCount(0);
+    for (const QVariantMap &d : detections) {
+        const int row=m_resultTable->rowCount();
+        m_resultTable->insertRow(row);
+        const QStringList values={
+            d.value("className").toString(),
+            QString::number(d.value("confidence").toDouble(),'f',3),
+            d.value("x").toString(),d.value("y").toString(),
+            d.value("w").toString(),d.value("h").toString(),
+            QFileInfo(modelPath).fileName()
+        };
+        for(int c=0;c<values.size();++c)
+            m_resultTable->setItem(row,c,new QTableWidgetItem(values[c]));
+    }
+    appendLog(QString("%1 推理完成：%2 个检测结果，耗时 %3 ms，已保存 %4")
+        .arg(backend == "python" ? "Python" : "C++")
+        .arg(detections.size()).arg(elapsedMs, 0, 'f', 2).arg(resultPath));
+    return true;
 }
 
 void MainWindow::openImageViewer(const QString &title, const QImage &image)
@@ -511,7 +676,7 @@ QWidget *MainWindow::createHistoryPage()
     auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
     auto *bar=new QHBoxLayout; bar->addWidget(new QLabel("<h2>训练、模型与推理历史</h2>")); bar->addStretch(); auto *refresh=button("刷新"); bar->addWidget(refresh); layout->addLayout(bar);
     auto *tabs = new QTabWidget;
-    m_history=new QTableWidget(0,7); m_history->setHorizontalHeaderLabels({"时间","图片","模型","结果图片","检测数","ID","操作"}); layout->addWidget(m_history);
+    m_history=new QTableWidget(0,8); m_history->setHorizontalHeaderLabels({"时间","后端","图片","模型","结果图片","检测数","ID","操作"}); layout->addWidget(m_history);
     m_trainHistory=new QTableWidget(0,8); m_trainHistory->setHorizontalHeaderLabels({"开始时间","状态","Precision","Recall","mAP50","mAP50-95","ID","操作"});
     m_modelHistory=new QTableWidget(0,7); m_modelHistory->setHorizontalHeaderLabels({"时间","名称","格式","精度","路径","大小","ID"});
     for (QTableWidget *table : {m_trainHistory, m_modelHistory, m_history})
@@ -545,20 +710,24 @@ void MainWindow::refreshHistory()
 {
     m_history->setRowCount(0);
     QSqlQuery inference(m_database.database());
-    inference.exec("SELECT t.created_at,t.image_path,t.model_path,t.result_path,COUNT(d.id),t.id FROM inference_task t LEFT JOIN detection d ON d.task_id=t.id GROUP BY t.id ORDER BY t.id DESC");
+    inference.exec("SELECT t.created_at,t.backend,t.image_path,t.model_path,t.result_path,"
+                   "COUNT(d.id),t.id FROM inference_task t LEFT JOIN detection d ON d.task_id=t.id "
+                   "GROUP BY t.id ORDER BY t.id DESC");
     while (inference.next()) {
         const int row = m_history->rowCount();
         m_history->insertRow(row);
         m_history->setItem(row, 0, new QTableWidgetItem(inference.value(0).toString()));
-        m_history->setItem(row, 1, pathItem(inference.value(1).toString()));
+        m_history->setItem(row, 1, new QTableWidgetItem(
+            inference.value(1).toString() == "python" ? "Python" : "C++"));
         m_history->setItem(row, 2, pathItem(inference.value(2).toString()));
         m_history->setItem(row, 3, pathItem(inference.value(3).toString()));
-        m_history->setItem(row, 4, new QTableWidgetItem(inference.value(4).toString()));
-        const qint64 taskId = inference.value(5).toLongLong();
-        m_history->setItem(row, 5, new QTableWidgetItem(QString::number(taskId)));
+        m_history->setItem(row, 4, pathItem(inference.value(4).toString()));
+        m_history->setItem(row, 5, new QTableWidgetItem(inference.value(5).toString()));
+        const qint64 taskId = inference.value(6).toLongLong();
+        m_history->setItem(row, 6, new QTableWidgetItem(QString::number(taskId)));
         auto *view = button("查看");
         connect(view, &QPushButton::clicked, this, [this, taskId] { restoreInferenceResult(taskId); });
-        m_history->setCellWidget(row, 6, view);
+        m_history->setCellWidget(row, 7, view);
     }
 
     m_trainHistory->setRowCount(0);
@@ -597,7 +766,7 @@ void MainWindow::refreshHistory()
         table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     }
     m_trainHistory->horizontalHeader()->setSectionResizeMode(7, QHeaderView::ResizeToContents);
-    m_history->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+    m_history->horizontalHeader()->setSectionResizeMode(7, QHeaderView::ResizeToContents);
     m_modelHistory->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
 }
 
@@ -676,7 +845,7 @@ void MainWindow::openTrainResult(qint64 taskId)
 void MainWindow::restoreInferenceResult(qint64 taskId)
 {
     QSqlQuery task(m_database.database());
-    task.prepare("SELECT image_path,result_path,model_path FROM inference_task WHERE id=?");
+    task.prepare("SELECT image_path,result_path,model_path,backend FROM inference_task WHERE id=?");
     task.addBindValue(taskId);
     if (!task.exec() || !task.next()) {
         QMessageBox::warning(this, "无法查看", "找不到对应的推理记录。");
@@ -686,6 +855,7 @@ void MainWindow::restoreInferenceResult(qint64 taskId)
     const QString imagePath = task.value(0).toString();
     const QString resultPath = task.value(1).toString();
     const QString modelPath = task.value(2).toString();
+    const QString backend = task.value(3).toString();
     const QImage original(imagePath);
     const QImage result(resultPath);
     if (original.isNull() || result.isNull()) {
@@ -698,6 +868,9 @@ void MainWindow::restoreInferenceResult(qint64 taskId)
 
     m_inferImage->setText(imagePath);
     m_inferModel->setText(modelPath);
+    const int backendIndex = m_inferBackend->findData(
+        backend == "python" ? "python" : "cpp");
+    if (backendIndex >= 0) m_inferBackend->setCurrentIndex(backendIndex);
     m_originalPreview->setImage(original);
     m_resultPreview->setImage(result);
     m_resultTable->setRowCount(0);

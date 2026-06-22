@@ -16,7 +16,8 @@ public:
     QString path() const;
     bool addDetection(qint64 taskId, const QVariantMap &item, QString *error = nullptr);
     qint64 createInferenceTask(const QString &imagePath, const QString &resultPath,
-                               const QString &modelPath, QString *error = nullptr);
+                               const QString &modelPath, const QString &backend,
+                               double elapsedMs, QString *error = nullptr);
     qint64 createTrainTask(const QString &datasetPath, const QString &parametersJson,
                            const QString &logPath, const QString &resultDir = {},
                            QString *error = nullptr);

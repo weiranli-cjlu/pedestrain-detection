@@ -44,7 +44,7 @@ bool DatabaseManager::initialize(QString *error)
         "CREATE TABLE IF NOT EXISTS annotation(id INTEGER PRIMARY KEY, image_id INTEGER NOT NULL, class_id INTEGER NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(image_id) REFERENCES image(id) ON DELETE CASCADE, FOREIGN KEY(class_id) REFERENCES class_info(id))",
         "CREATE TABLE IF NOT EXISTS train_task(id INTEGER PRIMARY KEY, dataset_id INTEGER, status TEXT NOT NULL, parameters_json TEXT, log_path TEXT, result_dir TEXT, precision REAL, recall REAL, map50 REAL, map5095 REAL, started_at TEXT, finished_at TEXT)",
         "CREATE TABLE IF NOT EXISTS model(id INTEGER PRIMARY KEY, train_task_id INTEGER, name TEXT NOT NULL, format TEXT NOT NULL, precision_type TEXT NOT NULL, path TEXT NOT NULL UNIQUE, source_model_path TEXT, input_size INTEGER, file_size INTEGER, created_at TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS inference_task(id INTEGER PRIMARY KEY, image_path TEXT NOT NULL, result_path TEXT, model_path TEXT NOT NULL, elapsed_ms REAL, created_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS inference_task(id INTEGER PRIMARY KEY, image_path TEXT NOT NULL, result_path TEXT, model_path TEXT NOT NULL, backend TEXT NOT NULL DEFAULT 'cpp', elapsed_ms REAL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS detection(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, class_id INTEGER, class_name TEXT, confidence REAL NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, FOREIGN KEY(task_id) REFERENCES inference_task(id) ON DELETE CASCADE)"
     };
     for (const QString &sql : schema) {
@@ -58,6 +58,7 @@ bool DatabaseManager::initialize(QString *error)
     QSqlQuery migration(m_db);
     migration.exec("ALTER TABLE model ADD COLUMN source_model_path TEXT");
     migration.exec("ALTER TABLE train_task ADD COLUMN result_dir TEXT");
+    migration.exec("ALTER TABLE inference_task ADD COLUMN backend TEXT NOT NULL DEFAULT 'cpp'");
     return true;
 }
 
@@ -73,13 +74,17 @@ QSqlDatabase DatabaseManager::database() const { return m_db; }
 QString DatabaseManager::path() const { return m_path; }
 
 qint64 DatabaseManager::createInferenceTask(const QString &imagePath, const QString &resultPath,
-                                            const QString &modelPath, QString *error)
+                                            const QString &modelPath, const QString &backend,
+                                            double elapsedMs, QString *error)
 {
     QSqlQuery q(m_db);
-    q.prepare("INSERT INTO inference_task(image_path,result_path,model_path,created_at) VALUES(?,?,?,?)");
+    q.prepare("INSERT INTO inference_task(image_path,result_path,model_path,backend,elapsed_ms,created_at) "
+              "VALUES(?,?,?,?,?,?)");
     q.addBindValue(imagePath);
     q.addBindValue(resultPath);
     q.addBindValue(modelPath);
+    q.addBindValue(backend);
+    q.addBindValue(elapsedMs);
     q.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     if (!q.exec()) {
         if (error) *error = q.lastError().text();

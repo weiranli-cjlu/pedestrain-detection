@@ -73,6 +73,45 @@ private Q_SLOTS:
         QVERIFY(hasResultDir);
     }
 
+    void databaseMigrationAddsInferenceBackend()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("legacy.db");
+        const QString connectionName = "legacy-infer-" + QUuid::createUuid().toString();
+        {
+            QSqlDatabase legacy = QSqlDatabase::addDatabase("QSQLITE", connectionName);
+            legacy.setDatabaseName(path);
+            QVERIFY(legacy.open());
+            QSqlQuery query(legacy);
+            QVERIFY(query.exec(
+                "CREATE TABLE inference_task(id INTEGER PRIMARY KEY,image_path TEXT NOT NULL,"
+                "result_path TEXT,model_path TEXT NOT NULL,elapsed_ms REAL,created_at TEXT NOT NULL)"));
+            legacy.close();
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+
+        DatabaseManager db(path);
+        QString error;
+        QVERIFY2(db.initialize(&error), qPrintable(error));
+        QSqlQuery columns(db.database());
+        QVERIFY(columns.exec("PRAGMA table_info(inference_task)"));
+        bool hasBackend = false;
+        while (columns.next())
+            hasBackend = hasBackend || columns.value(1).toString() == "backend";
+        QVERIFY(hasBackend);
+
+        const qint64 task = db.createInferenceTask(
+            "image.jpg", "result.jpg", "model.pt", "python", 12.5, &error);
+        QVERIFY2(task > 0, qPrintable(error));
+        QSqlQuery record(db.database());
+        record.prepare("SELECT backend,elapsed_ms FROM inference_task WHERE id=?");
+        record.addBindValue(task);
+        QVERIFY(record.exec());
+        QVERIFY(record.next());
+        QCOMPARE(record.value(0).toString(), QString("python"));
+        QCOMPARE(record.value(1).toDouble(), 12.5);
+    }
+
     void runtimePathsFindRootFromBuildDirectories()
     {
         QTemporaryDir dir;

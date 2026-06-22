@@ -46,6 +46,12 @@ private:
     void saveCurrentAnnotationsToDatabase();
     void handleTrainResult(const QJsonObject &result);
     void handleModelResult(const QJsonObject &result);
+    void handlePythonInferenceResult(const QJsonObject &result);
+    void runCppInference(const QImage &image);
+    bool showAndPersistInferenceResult(const QString &imagePath, const QString &resultPath,
+                                       const QString &modelPath, const QString &backend,
+                                       double elapsedMs, const QVector<QVariantMap> &detections,
+                                       QString *error);
     void openImageViewer(const QString &title, const QImage &image);
     void openTrainResult(qint64 taskId);
     void restoreInferenceResult(qint64 taskId);
@@ -54,6 +60,7 @@ private:
     DatabaseManager m_database;
     ProcessManager m_trainProcess;
     ProcessManager m_quantizeProcess;
+    ProcessManager m_inferProcess;
     OnnxDetector m_detector;
 
     QListWidget *m_navigation = nullptr;
@@ -86,12 +93,15 @@ private:
 
     QLineEdit *m_inferModel = nullptr;
     QLineEdit *m_inferImage = nullptr;
+    QComboBox *m_inferBackend = nullptr;
+    QLabel *m_inferDescription = nullptr;
     ImagePreview *m_originalPreview = nullptr;
     ImagePreview *m_resultPreview = nullptr;
     QTableWidget *m_resultTable = nullptr;
     QDoubleSpinBox *m_confidence = nullptr;
     QDoubleSpinBox *m_nms = nullptr;
     QPushButton *m_inferButton = nullptr;
+    bool m_pythonInferenceResultReceived = false;
 
     QTableWidget *m_history = nullptr;
     QTableWidget *m_trainHistory = nullptr;

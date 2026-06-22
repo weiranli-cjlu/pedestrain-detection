@@ -126,7 +126,11 @@ Qt 6、OpenCV、Qt SQLite 插件、uv 和图形环境；Python 环境可在
 3. 生成 YOLO 数据集。
 4. 使用 CPU 训练 YOLO 模型。
 5. 将 `best.pt` 导出为 ONNX，并按需执行 INT8 静态量化。
-6. 使用 OpenCV DNN 推理，结果写入 `results/` 和 SQLite。
+6. 在“图像推理”中选择推理后端：
+   - C++ / OpenCV DNN：支持 ONNX。
+   - Python / Ultralytics：支持 PT 和 ONNX，使用 CPU 异步推理。
+7. 两种后端的结果均写入 `results/` 和 SQLite，可在推理历史中查看后端、
+   检测结果并恢复预览。
 
 标注框左上角显示“类别编号 · 类别名称”。顶部类别下拉框用于设置新建框的
 类别；如需修改已有标注，先选中一个或多个框，再点击“修改选中类别”。
