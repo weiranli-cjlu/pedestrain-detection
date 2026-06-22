@@ -50,6 +50,7 @@ qt_add_executable(QtYoloSystem
     src/annotation/annotationview.cpp src/annotation/annotationview.h
     src/process/processmanager.cpp src/process/processmanager.h
     src/infer/onnxdetector.cpp src/infer/onnxdetector.h
+    src/widgets/imagepreview.cpp src/widgets/imagepreview.h
     src/utils/runtimepaths.cpp src/utils/runtimepaths.h
 )
 
@@ -76,6 +77,7 @@ if(BUILD_TESTING)
         src/utils/runtimepaths.cpp src/utils/runtimepaths.h
         src/process/processmanager.cpp src/process/processmanager.h
         src/infer/onnxdetector.cpp src/infer/onnxdetector.h
+        src/widgets/imagepreview.cpp src/widgets/imagepreview.h
     )
     target_include_directories(QtYoloTests PRIVATE src)
     target_link_libraries(QtYoloTests PRIVATE

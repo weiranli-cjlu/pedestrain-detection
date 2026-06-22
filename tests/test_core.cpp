@@ -3,6 +3,7 @@
 #include "../src/utils/runtimepaths.h"
 #include "../src/process/processmanager.h"
 #include "../src/infer/onnxdetector.h"
+#include "../src/widgets/imagepreview.h"
 
 #include <QFile>
 #include <QTemporaryDir>
@@ -140,6 +141,48 @@ private Q_SLOTS:
         QVERIFY(!detector.load(dir.filePath("third.onnx"), &error));
         QCOMPARE(detector.className(0), QString("行人"));
         QCOMPARE(detector.className(1), QString("自行车"));
+    }
+
+    void imagePreviewKeepsAspectRatioWhenResized()
+    {
+        ImagePreview preview("空");
+        preview.resize(400, 300);
+        preview.show();
+        QImage image(800, 400, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        preview.setImage(image);
+        QCoreApplication::processEvents();
+
+        QVERIFY(!preview.pixmap().isNull());
+        QCOMPARE(preview.pixmap().width() * image.height(),
+                 preview.pixmap().height() * image.width());
+        QVERIFY(preview.pixmap().size().width() <= preview.contentsRect().width());
+        QVERIFY(preview.pixmap().size().height() <= preview.contentsRect().height());
+
+        const QSize firstSize = preview.pixmap().size();
+        preview.resize(280, 280);
+        QCoreApplication::processEvents();
+        QVERIFY(preview.pixmap().size() != firstSize);
+        QCOMPARE(preview.pixmap().width() * image.height(),
+                 preview.pixmap().height() * image.width());
+    }
+
+    void imagePreviewActivatesOnlyWithAnImage()
+    {
+        ImagePreview preview("空");
+        preview.resize(300, 200);
+        preview.show();
+        QSignalSpy activated(&preview, &ImagePreview::activated);
+
+        QTest::mouseDClick(&preview, Qt::LeftButton);
+        QCOMPARE(activated.size(), 0);
+
+        QImage image(100, 100, QImage::Format_RGB32);
+        image.fill(Qt::blue);
+        preview.setImage(image);
+        QTest::mouseDClick(&preview, Qt::LeftButton);
+        QCOMPARE(activated.size(), 1);
+        QCOMPARE(preview.image(), image);
     }
 };
 

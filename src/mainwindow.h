@@ -19,6 +19,7 @@ class QSpinBox;
 class QStackedWidget;
 class QTableWidget;
 class QPushButton;
+class ImagePreview;
 
 class MainWindow : public QMainWindow
 {
@@ -45,6 +46,7 @@ private:
     void saveCurrentAnnotationsToDatabase();
     void handleTrainResult(const QJsonObject &result);
     void handleModelResult(const QJsonObject &result);
+    void openImageViewer(const QString &title, const QImage &image);
 
     RuntimePaths m_paths;
     DatabaseManager m_database;
@@ -82,8 +84,8 @@ private:
 
     QLineEdit *m_inferModel = nullptr;
     QLineEdit *m_inferImage = nullptr;
-    QLabel *m_originalPreview = nullptr;
-    QLabel *m_resultPreview = nullptr;
+    ImagePreview *m_originalPreview = nullptr;
+    ImagePreview *m_resultPreview = nullptr;
     QTableWidget *m_resultTable = nullptr;
     QDoubleSpinBox *m_confidence = nullptr;
     QDoubleSpinBox *m_nms = nullptr;

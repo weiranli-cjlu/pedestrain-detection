@@ -1,9 +1,11 @@
 #include "mainwindow.h"
 
 #include "dataset/datasetmanager.h"
+#include "widgets/imagepreview.h"
 
 #include <QComboBox>
 #include <QDateTime>
+#include <QDialog>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFile>
@@ -21,7 +23,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QScrollArea>
+#include <QScreen>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QSplitter>
@@ -400,19 +402,29 @@ QWidget *MainWindow::createInferPage()
     m_nms=new QDoubleSpinBox; m_nms->setRange(.01,.99); m_nms->setValue(.45); m_nms->setSingleStep(.05);
     m_inferButton=button("开始推理","primary");
     settings->addWidget(new QLabel("置信度")); settings->addWidget(m_confidence); settings->addWidget(new QLabel("NMS")); settings->addWidget(m_nms); settings->addWidget(m_inferButton); settings->addStretch(); layout->addLayout(settings);
-    auto *previews=new QSplitter; m_originalPreview=new QLabel("原始图像"); m_resultPreview=new QLabel("检测结果");
-    for(auto *label:{m_originalPreview,m_resultPreview}){ label->setAlignment(Qt::AlignCenter); label->setMinimumHeight(260); label->setStyleSheet("border:1px solid #343c4b;background:#080a0e;"); }
-    previews->addWidget(m_originalPreview); previews->addWidget(m_resultPreview); layout->addWidget(previews,1);
-    m_resultTable=new QTableWidget(0,7); m_resultTable->setHorizontalHeaderLabels({"类别","置信度","x","y","w","h","模型"}); m_resultTable->horizontalHeader()->setStretchLastSection(true); layout->addWidget(m_resultTable);
+    auto *previews=new QSplitter; m_originalPreview=new ImagePreview("原始图像 · 双击查看大图"); m_resultPreview=new ImagePreview("检测结果 · 双击查看大图");
+    previews->addWidget(m_originalPreview); previews->addWidget(m_resultPreview);
+    previews->setStretchFactor(0,1); previews->setStretchFactor(1,2); previews->setSizes({360,720});
+    m_resultTable=new QTableWidget(0,7); m_resultTable->setHorizontalHeaderLabels({"类别","置信度","x","y","w","h","模型"}); m_resultTable->horizontalHeader()->setStretchLastSection(true);
+    auto *content=new QSplitter(Qt::Vertical); content->addWidget(previews); content->addWidget(m_resultTable);
+    content->setStretchFactor(0,4); content->setStretchFactor(1,1); content->setSizes({620,180});
+    layout->addWidget(content,1);
+    connect(m_originalPreview,&ImagePreview::activated,this,[this]{
+        openImageViewer("原始图像",m_originalPreview->image());
+    });
+    connect(m_resultPreview,&ImagePreview::activated,this,[this]{
+        openImageViewer("检测结果",m_resultPreview->image());
+    });
     connect(m_inferButton,&QPushButton::clicked,this,[this]{
         QString error; QImage image(m_inferImage->text());
         if(image.isNull()){ QMessageBox::warning(this,"图片无效","请选择可读取的图片"); return; }
-        m_originalPreview->setPixmap(QPixmap::fromImage(image).scaled(m_originalPreview->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation));
+        m_originalPreview->setImage(image);
+        m_resultPreview->setImage({});
         m_detector.setClassNames(classNames());
         if(!m_detector.load(m_inferModel->text(),&error)){ QMessageBox::warning(this,"模型加载失败",error); return; }
         QImage rendered; const auto detections=m_detector.detect(image,m_confidence->value(),m_nms->value(),&rendered,&error);
         if(!error.isEmpty()){ QMessageBox::warning(this,"推理失败",error); return; }
-        m_resultPreview->setPixmap(QPixmap::fromImage(rendered).scaled(m_resultPreview->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation));
+        m_resultPreview->setImage(rendered);
         const QString resultDir=m_paths.resultsDir(); QDir().mkpath(resultDir);
         const QString resultPath=QDir(resultDir).filePath(QFileInfo(m_inferImage->text()).completeBaseName()+"_"+QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")+".jpg");
         rendered.save(resultPath);
@@ -427,6 +439,25 @@ QWidget *MainWindow::createInferPage()
         appendLog(QString("推理完成：%1 个检测结果，已保存 %2").arg(detections.size()).arg(resultPath));
     });
     return page;
+}
+
+void MainWindow::openImageViewer(const QString &title, const QImage &image)
+{
+    if (image.isNull()) return;
+
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(title);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *preview = new ImagePreview(title);
+    preview->setCursor(Qt::ArrowCursor);
+    preview->setToolTip("图片将随窗口大小等比例缩放");
+    preview->setImage(image);
+    layout->addWidget(preview);
+
+    const QRect available = screen()->availableGeometry();
+    dialog->resize(qRound(available.width() * .8), qRound(available.height() * .8));
+    dialog->show();
 }
 
 QWidget *MainWindow::createHistoryPage()
