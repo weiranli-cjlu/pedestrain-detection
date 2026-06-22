@@ -4,8 +4,11 @@
 #include "../src/process/processmanager.h"
 #include "../src/infer/onnxdetector.h"
 #include "../src/widgets/imagepreview.h"
+#include "../src/annotation/annotationview.h"
 
 #include <QFile>
+#include <QGraphicsRectItem>
+#include <QGraphicsSimpleTextItem>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QSqlQuery>
@@ -222,6 +225,51 @@ private Q_SLOTS:
         QTest::mouseDClick(&preview, Qt::LeftButton);
         QCOMPARE(activated.size(), 1);
         QCOMPARE(preview.image(), image);
+    }
+
+    void annotationLabelsAndExplicitClassChange()
+    {
+        QTemporaryDir dir;
+        const QString imagePath = dir.filePath("sample.png");
+        QImage image(200, 100, QImage::Format_RGB32);
+        image.fill(Qt::black);
+        QVERIFY(image.save(imagePath));
+
+        QString error;
+        QVERIFY(DatasetManager::writeYolo(
+            dir.filePath("sample.txt"), {{0, QRectF(.1, .1, .4, .5)}}, &error));
+
+        AnnotationView view;
+        view.setClassNames({"行人", "自行车"});
+        QVERIFY2(view.loadImage(imagePath, &error), qPrintable(error));
+
+        QGraphicsRectItem *box = nullptr;
+        QGraphicsSimpleTextItem *label = nullptr;
+        for (QGraphicsItem *item : view.scene()->items()) {
+            if (!box) box = dynamic_cast<QGraphicsRectItem *>(item);
+            if (!label) label = dynamic_cast<QGraphicsSimpleTextItem *>(item);
+        }
+        QVERIFY(box);
+        QVERIFY(label);
+        QCOMPARE(label->text(), QString("0 · 行人"));
+
+        box->setSelected(true);
+        view.setCurrentClass(1);
+        QCOMPARE(view.annotations().constFirst().classId, 0);
+
+        QCOMPARE(view.setSelectedClass(1), 1);
+        QCOMPARE(view.annotations().constFirst().classId, 1);
+        QCOMPARE(label->text(), QString("1 · 自行车"));
+        QCOMPARE(view.boxCount(), 1);
+
+        view.setClassNames({"行人"});
+        QCOMPARE(label->text(), QString("1 · class_1"));
+
+        QVERIFY2(view.save(&error), qPrintable(error));
+        AnnotationView reloaded;
+        reloaded.setClassNames({"行人", "自行车"});
+        QVERIFY2(reloaded.loadImage(imagePath, &error), qPrintable(error));
+        QCOMPARE(reloaded.annotations().constFirst().classId, 1);
     }
 };
 

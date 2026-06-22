@@ -307,9 +307,10 @@ QWidget *MainWindow::createAnnotationPage()
     layout->addWidget(new QLabel("<h2>图像标注</h2>"));
     auto *tools = new QHBoxLayout;
     m_annotationClass = new QComboBox;
+    auto *changeClass = button("修改选中类别");
     auto *save = button("保存标注", "primary"), *remove = button("删除选中"), *fit = button("适应窗口"), *left = button("↶ 旋转"), *right = button("↷ 旋转");
     tools->addWidget(new QLabel("当前类别")); tools->addWidget(m_annotationClass);
-    tools->addWidget(save); tools->addWidget(remove); tools->addWidget(fit); tools->addWidget(left); tools->addWidget(right); tools->addStretch();
+    tools->addWidget(changeClass); tools->addWidget(save); tools->addWidget(remove); tools->addWidget(fit); tools->addWidget(left); tools->addWidget(right); tools->addStretch();
     layout->addLayout(tools);
     auto *split = new QSplitter;
     m_annotationImages = new QListWidget;
@@ -324,6 +325,15 @@ QWidget *MainWindow::createAnnotationPage()
     });
     connect(m_annotationClass, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
         if (index >= 0) m_annotation->setCurrentClass(m_annotationClass->itemData(index).toInt());
+    });
+    connect(changeClass, &QPushButton::clicked, this, [this] {
+        const int index = m_annotationClass->currentIndex();
+        if (index < 0) return;
+        const int selected = m_annotation->setSelectedClass(m_annotationClass->itemData(index).toInt());
+        if (selected == 0)
+            statusBar()->showMessage("请先选择需要修改类别的标注框", 3000);
+        else
+            statusBar()->showMessage(QString("已为 %1 个标注框设置类别").arg(selected), 3000);
     });
     connect(save, &QPushButton::clicked, this, [this] {
         QString e;
@@ -521,9 +531,14 @@ void MainWindow::refreshClasses()
 {
     if(!m_classes || !m_annotationClass)return;
     m_classes->clear(); m_annotationClass->clear();
+    QStringList names;
     QSqlQuery q(m_database.database()); q.exec("SELECT id,name,class_index FROM class_info ORDER BY class_index");
     while(q.next()){ auto *item=new QListWidgetItem(QString("%1  %2").arg(q.value(2).toInt()).arg(q.value(1).toString())); item->setData(Qt::UserRole,q.value(0)); m_classes->addItem(item);
-        m_annotationClass->addItem(QString("%1 · %2").arg(q.value(2).toInt()).arg(q.value(1).toString()),q.value(2)); }
+        m_annotationClass->addItem(QString("%1 · %2").arg(q.value(2).toInt()).arg(q.value(1).toString()),q.value(2));
+        while (names.size() <= q.value(2).toInt()) names.append(QString());
+        names[q.value(2).toInt()] = q.value(1).toString();
+    }
+    m_annotation->setClassNames(names);
 }
 
 void MainWindow::refreshHistory()

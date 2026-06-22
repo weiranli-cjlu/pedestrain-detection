@@ -15,7 +15,9 @@ public:
 
     bool loadImage(const QString &path, QString *error = nullptr);
     bool save(QString *error = nullptr);
+    void setClassNames(const QStringList &names);
     void setCurrentClass(int classId);
+    int setSelectedClass(int classId);
     void deleteSelected();
     void fitImage();
     void rotateImage(qreal degrees);
@@ -42,6 +44,7 @@ private:
     QGraphicsScene *m_scene = nullptr;
     QGraphicsPixmapItem *m_imageItem = nullptr;
     QString m_imagePath;
+    QStringList m_classNames;
     int m_currentClass = 0;
     bool m_drawing = false;
     bool m_panning = false;

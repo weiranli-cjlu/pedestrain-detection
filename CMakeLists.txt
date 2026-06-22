@@ -78,6 +78,7 @@ if(BUILD_TESTING)
         src/process/processmanager.cpp src/process/processmanager.h
         src/infer/onnxdetector.cpp src/infer/onnxdetector.h
         src/widgets/imagepreview.cpp src/widgets/imagepreview.h
+        src/annotation/annotationview.cpp src/annotation/annotationview.h
     )
     target_include_directories(QtYoloTests PRIVATE src)
     target_link_libraries(QtYoloTests PRIVATE

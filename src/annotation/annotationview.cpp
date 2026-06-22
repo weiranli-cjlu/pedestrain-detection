@@ -3,10 +3,12 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QGraphicsPixmapItem>
+#include <QGraphicsSimpleTextItem>
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPen>
 #include <QScrollBar>
 #include <QWheelEvent>
@@ -14,6 +16,34 @@
 namespace {
 constexpr int ClassRole = Qt::UserRole + 1;
 constexpr qreal HandleSize = 8.0;
+
+class ClassLabelItem final : public QGraphicsSimpleTextItem
+{
+public:
+    explicit ClassLabelItem(QGraphicsItem *parent = nullptr) : QGraphicsSimpleTextItem(parent)
+    {
+        setBrush(Qt::white);
+        setFlag(ItemIgnoresTransformations);
+        setAcceptedMouseButtons(Qt::NoButton);
+    }
+
+    QRectF boundingRect() const override
+    {
+        return QGraphicsSimpleTextItem::boundingRect().adjusted(-4, -2, 4, 2);
+    }
+
+    void paint(QPainter *painter, const QStyleOptionGraphicsItem *option,
+               QWidget *widget = nullptr) override
+    {
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(20, 24, 31, 210));
+        painter->drawRoundedRect(boundingRect(), 3, 3);
+        painter->translate(4, 2);
+        QGraphicsSimpleTextItem::paint(painter, option, widget);
+        painter->restore();
+    }
+};
 
 class ResizeRectItem final : public QGraphicsRectItem
 {
@@ -24,6 +54,15 @@ public:
         setPos(sceneRect.topLeft());
         setAcceptHoverEvents(true);
         setFlags(ItemIsSelectable | ItemIsMovable | ItemIsFocusable | ItemSendsGeometryChanges);
+        m_label = new ClassLabelItem(this);
+        m_label->setPos(4, 4);
+    }
+
+    void setClassLabel(int classId, const QString &text)
+    {
+        setData(ClassRole, classId);
+        m_label->setText(text);
+        setToolTip(QString("%1 · 拖动移动 · Delete 删除").arg(text));
     }
 
 protected:
@@ -107,7 +146,16 @@ private:
     bool m_resizing = false;
     QPointF m_pressScene;
     QRectF m_originalSceneRect;
+    ClassLabelItem *m_label = nullptr;
 };
+
+QString classLabel(int classId, const QStringList &classNames)
+{
+    const QString name = classId >= 0 && classId < classNames.size()
+        && !classNames[classId].isEmpty()
+        ? classNames[classId] : QString("class_%1").arg(classId);
+    return QString("%1 · %2").arg(classId).arg(name);
+}
 }
 
 AnnotationView::AnnotationView(QWidget *parent) : QGraphicsView(parent), m_scene(new QGraphicsScene(this))
@@ -171,20 +219,40 @@ void AnnotationView::addBox(const QRectF &rect, int classId)
     m_scene->addItem(item);
     item->setPen(QPen(QColor("#40d9ff"), 2));
     item->setBrush(QColor(64, 217, 255, 35));
-    item->setData(ClassRole, classId);
-    item->setToolTip(QString("类别 %1 · 拖动移动 · Delete 删除").arg(classId));
+    item->setClassLabel(classId, classLabel(classId, m_classNames));
+}
+
+void AnnotationView::setClassNames(const QStringList &names)
+{
+    m_classNames = names;
+    for (QGraphicsItem *item : m_scene->items()) {
+        if (auto *rect = dynamic_cast<ResizeRectItem *>(item)) {
+            const int classId = rect->data(ClassRole).toInt();
+            rect->setClassLabel(classId, classLabel(classId, m_classNames));
+        }
+    }
 }
 
 void AnnotationView::setCurrentClass(int classId)
 {
     m_currentClass = qMax(0, classId);
+}
+
+int AnnotationView::setSelectedClass(int classId)
+{
+    const int selectedClass = qMax(0, classId);
+    int selected = 0;
+    int changed = 0;
     for (QGraphicsItem *item : m_scene->selectedItems()) {
-        if (auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item)) {
-            rect->setData(ClassRole, m_currentClass);
-            rect->setToolTip(QString("类别 %1").arg(m_currentClass));
-            Q_EMIT annotationChanged();
+        if (auto *rect = dynamic_cast<ResizeRectItem *>(item)) {
+            ++selected;
+            if (rect->data(ClassRole).toInt() == selectedClass) continue;
+            rect->setClassLabel(selectedClass, classLabel(selectedClass, m_classNames));
+            ++changed;
         }
     }
+    if (changed > 0) Q_EMIT annotationChanged();
+    return selected;
 }
 
 void AnnotationView::deleteSelected()
