@@ -20,15 +20,27 @@ struct OnnxDetector::Impl {
 bool OnnxDetector::load(const QString &modelPath, QString *error)
 {
     m_impl = std::make_shared<Impl>();
+    m_classNames = m_fallbackClassNames;
     try {
         QFile metadataFile(modelPath + ".json");
         if (metadataFile.open(QIODevice::ReadOnly)) {
-            const QJsonObject metadata = QJsonDocument::fromJson(metadataFile.readAll()).object();
-            m_impl->inputSize = metadata.value("input_size").toInt(640);
-            if (m_classNames.isEmpty()) {
+            QJsonParseError parseError;
+            const QJsonDocument document = QJsonDocument::fromJson(metadataFile.readAll(), &parseError);
+            if (parseError.error == QJsonParseError::NoError && document.isObject()) {
+                const QJsonObject metadata = document.object();
+                m_impl->inputSize = metadata.value("input_size").toInt(640);
                 const QJsonObject names = metadata.value("names").toObject();
-                for (int i = 0; names.contains(QString::number(i)); ++i)
-                    m_classNames << names.value(QString::number(i)).toString();
+                QStringList modelClassNames;
+                for (int i = 0; names.contains(QString::number(i)); ++i) {
+                    const QString name = names.value(QString::number(i)).toString();
+                    if (name.isEmpty()) {
+                        modelClassNames.clear();
+                        break;
+                    }
+                    modelClassNames << name;
+                }
+                if (!modelClassNames.isEmpty() && modelClassNames.size() == names.size())
+                    m_classNames = modelClassNames;
             }
         } else {
             QFile modelFile(modelPath);
@@ -95,9 +107,7 @@ QVector<Detection> OnnxDetector::detect(const QImage &source, float threshold, f
     for (int index : keep) {
         QRect box(boxes[index].x, boxes[index].y, boxes[index].width, boxes[index].height);
         box = box.intersected(rendered->rect());
-        const QString className = classIds[index] >= 0 && classIds[index] < m_classNames.size()
-            ? m_classNames[classIds[index]] : QString("class_%1").arg(classIds[index]);
-        Detection d{classIds[index], className, scores[index], box};
+        Detection d{classIds[index], className(classIds[index]), scores[index], box};
         result.append(d);
         painter.drawRect(box);
         painter.drawText(box.topLeft() + QPoint(2, -4), QString("%1 %2").arg(d.className).arg(d.confidence, 0, 'f', 2));
@@ -105,7 +115,17 @@ QVector<Detection> OnnxDetector::detect(const QImage &source, float threshold, f
     return result;
 }
 
-void OnnxDetector::setClassNames(const QStringList &names) { m_classNames = names; }
+void OnnxDetector::setClassNames(const QStringList &names)
+{
+    m_fallbackClassNames = names;
+    m_classNames = names;
+}
+
+QString OnnxDetector::className(int classId) const
+{
+    return classId >= 0 && classId < m_classNames.size()
+        ? m_classNames[classId] : QString("class_%1").arg(classId);
+}
 
 QVariantMap OnnxDetector::metadata() const
 {

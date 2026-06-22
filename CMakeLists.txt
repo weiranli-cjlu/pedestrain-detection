@@ -75,9 +75,13 @@ if(BUILD_TESTING)
         src/dataset/datasetmanager.cpp src/dataset/datasetmanager.h
         src/utils/runtimepaths.cpp src/utils/runtimepaths.h
         src/process/processmanager.cpp src/process/processmanager.h
+        src/infer/onnxdetector.cpp src/infer/onnxdetector.h
     )
     target_include_directories(QtYoloTests PRIVATE src)
-    target_link_libraries(QtYoloTests PRIVATE Qt6::Test Qt6::Sql Qt6::Widgets)
+    target_link_libraries(QtYoloTests PRIVATE
+        Qt6::Test Qt6::Sql Qt6::Widgets
+        opencv_core opencv_imgproc opencv_imgcodecs opencv_dnn
+    )
     target_compile_definitions(QtYoloTests PRIVATE QT_NO_KEYWORDS QTYOLO_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     add_test(NAME QtYoloTests COMMAND QtYoloTests)
     set_tests_properties(QtYoloTests PROPERTIES

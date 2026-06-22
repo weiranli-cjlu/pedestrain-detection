@@ -2,6 +2,7 @@
 #include "../src/dataset/datasetmanager.h"
 #include "../src/utils/runtimepaths.h"
 #include "../src/process/processmanager.h"
+#include "../src/infer/onnxdetector.h"
 
 #include <QFile>
 #include <QTemporaryDir>
@@ -88,6 +89,57 @@ private Q_SLOTS:
         const QJsonObject result = resultSpy.takeFirst().at(0).toJsonObject();
         QCOMPARE(result.value("status").toString(), QString("completed"));
         QCOMPARE(result.value("value").toInt(), 7);
+    }
+
+    void inferenceClassNamesPreferModelMetadata()
+    {
+        QTemporaryDir dir;
+        const QString modelPath = dir.filePath("animals.onnx");
+        QFile metadata(modelPath + ".json");
+        QVERIFY(metadata.open(QIODevice::WriteOnly));
+        metadata.write(R"({"input_size":640,"names":{"0":"猫","1":"狗"}})");
+        metadata.close();
+
+        OnnxDetector detector;
+        detector.setClassNames({"object"});
+        QString error;
+        QVERIFY(!detector.load(modelPath, &error));
+        QCOMPARE(detector.className(0), QString("猫"));
+        QCOMPARE(detector.className(1), QString("狗"));
+        QCOMPARE(detector.className(2), QString("class_2"));
+    }
+
+    void inferenceClassNamesFallBackAndResetBetweenModels()
+    {
+        QTemporaryDir dir;
+        const QString firstModel = dir.filePath("first.onnx");
+        QFile metadata(firstModel + ".json");
+        QVERIFY(metadata.open(QIODevice::WriteOnly));
+        metadata.write(R"({"names":{"0":"猫","1":"狗"}})");
+        metadata.close();
+
+        OnnxDetector detector;
+        detector.setClassNames({"行人", "自行车"});
+        QString error;
+        QVERIFY(!detector.load(firstModel, &error));
+        QCOMPARE(detector.className(0), QString("猫"));
+
+        const QString secondModel = dir.filePath("second.onnx");
+        QFile invalidMetadata(secondModel + ".json");
+        QVERIFY(invalidMetadata.open(QIODevice::WriteOnly));
+        invalidMetadata.write(R"({"names":{"0":"汽车","2":"卡车"}})");
+        invalidMetadata.close();
+
+        error.clear();
+        QVERIFY(!detector.load(secondModel, &error));
+        QCOMPARE(detector.className(0), QString("行人"));
+        QCOMPARE(detector.className(1), QString("自行车"));
+        QCOMPARE(detector.className(2), QString("class_2"));
+
+        error.clear();
+        QVERIFY(!detector.load(dir.filePath("third.onnx"), &error));
+        QCOMPARE(detector.className(0), QString("行人"));
+        QCOMPARE(detector.className(1), QString("自行车"));
     }
 };
 

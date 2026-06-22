@@ -23,10 +23,12 @@ public:
                               QImage *rendered, QString *error = nullptr);
     bool available() const;
     void setClassNames(const QStringList &names);
+    QString className(int classId) const;
     QVariantMap metadata() const;
 
 private:
     struct Impl;
     std::shared_ptr<Impl> m_impl;
+    QStringList m_fallbackClassNames;
     QStringList m_classNames;
 };
