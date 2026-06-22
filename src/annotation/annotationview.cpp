@@ -1,0 +1,296 @@
+#include "annotationview.h"
+
+#include <QFileInfo>
+#include <QDir>
+#include <QGraphicsPixmapItem>
+#include <QGraphicsSceneHoverEvent>
+#include <QGraphicsSceneMouseEvent>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPen>
+#include <QScrollBar>
+#include <QWheelEvent>
+
+namespace {
+constexpr int ClassRole = Qt::UserRole + 1;
+constexpr qreal HandleSize = 8.0;
+
+class ResizeRectItem final : public QGraphicsRectItem
+{
+public:
+    explicit ResizeRectItem(const QRectF &sceneRect, const QRectF &bounds)
+        : QGraphicsRectItem(0, 0, sceneRect.width(), sceneRect.height()), m_bounds(bounds)
+    {
+        setPos(sceneRect.topLeft());
+        setAcceptHoverEvents(true);
+        setFlags(ItemIsSelectable | ItemIsMovable | ItemIsFocusable | ItemSendsGeometryChanges);
+    }
+
+protected:
+    void hoverMoveEvent(QGraphicsSceneHoverEvent *event) override
+    {
+        m_edges = edgesAt(event->pos());
+        if ((m_edges & Qt::LeftEdge && m_edges & Qt::TopEdge)
+            || (m_edges & Qt::RightEdge && m_edges & Qt::BottomEdge))
+            setCursor(Qt::SizeFDiagCursor);
+        else if ((m_edges & Qt::RightEdge && m_edges & Qt::TopEdge)
+                 || (m_edges & Qt::LeftEdge && m_edges & Qt::BottomEdge))
+            setCursor(Qt::SizeBDiagCursor);
+        else if (m_edges & (Qt::LeftEdge | Qt::RightEdge))
+            setCursor(Qt::SizeHorCursor);
+        else if (m_edges & (Qt::TopEdge | Qt::BottomEdge))
+            setCursor(Qt::SizeVerCursor);
+        else
+            setCursor(Qt::SizeAllCursor);
+        QGraphicsRectItem::hoverMoveEvent(event);
+    }
+
+    void mousePressEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        m_edges = edgesAt(event->pos());
+        m_resizing = m_edges != Qt::Edges();
+        m_pressScene = event->scenePos();
+        m_originalSceneRect = sceneBoundingRect();
+        QGraphicsRectItem::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (!m_resizing) {
+            QGraphicsRectItem::mouseMoveEvent(event);
+            return;
+        }
+        QRectF candidate = m_originalSceneRect;
+        const QPointF delta = event->scenePos() - m_pressScene;
+        if (m_edges & Qt::LeftEdge) candidate.setLeft(candidate.left() + delta.x());
+        if (m_edges & Qt::RightEdge) candidate.setRight(candidate.right() + delta.x());
+        if (m_edges & Qt::TopEdge) candidate.setTop(candidate.top() + delta.y());
+        if (m_edges & Qt::BottomEdge) candidate.setBottom(candidate.bottom() + delta.y());
+        candidate = candidate.normalized().intersected(m_bounds);
+        if (candidate.width() < 4 || candidate.height() < 4) return;
+        prepareGeometryChange();
+        setPos(candidate.topLeft());
+        setRect(0, 0, candidate.width(), candidate.height());
+    }
+
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        m_resizing = false;
+        QGraphicsRectItem::mouseReleaseEvent(event);
+    }
+
+    QVariant itemChange(GraphicsItemChange change, const QVariant &value) override
+    {
+        if (change == ItemPositionChange && scene()) {
+            QPointF position = value.toPointF();
+            const QRectF local = rect();
+            position.setX(qBound(m_bounds.left(), position.x(), m_bounds.right() - local.width()));
+            position.setY(qBound(m_bounds.top(), position.y(), m_bounds.bottom() - local.height()));
+            return position;
+        }
+        return QGraphicsRectItem::itemChange(change, value);
+    }
+
+private:
+    Qt::Edges edgesAt(const QPointF &point) const
+    {
+        Qt::Edges edges;
+        if (qAbs(point.x() - rect().left()) <= HandleSize) edges |= Qt::LeftEdge;
+        if (qAbs(point.x() - rect().right()) <= HandleSize) edges |= Qt::RightEdge;
+        if (qAbs(point.y() - rect().top()) <= HandleSize) edges |= Qt::TopEdge;
+        if (qAbs(point.y() - rect().bottom()) <= HandleSize) edges |= Qt::BottomEdge;
+        return edges;
+    }
+
+    QRectF m_bounds;
+    Qt::Edges m_edges;
+    bool m_resizing = false;
+    QPointF m_pressScene;
+    QRectF m_originalSceneRect;
+};
+}
+
+AnnotationView::AnnotationView(QWidget *parent) : QGraphicsView(parent), m_scene(new QGraphicsScene(this))
+{
+    setScene(m_scene);
+    setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    setDragMode(QGraphicsView::NoDrag);
+    setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
+    setBackgroundBrush(QColor("#171a21"));
+    setFocusPolicy(Qt::StrongFocus);
+}
+
+bool AnnotationView::loadImage(const QString &path, QString *error)
+{
+    if (!m_imagePath.isEmpty() && !save(error)) return false;
+    QPixmap pixmap(path);
+    if (pixmap.isNull()) {
+        if (error) *error = "无法读取图像：" + path;
+        return false;
+    }
+    m_scene->clear();
+    m_imageItem = m_scene->addPixmap(pixmap);
+    m_imageItem->setZValue(-1);
+    m_scene->setSceneRect(pixmap.rect());
+    m_imagePath = path;
+
+    QVector<YoloAnnotation> labels;
+    if (!DatasetManager::readYolo(labelPath(), &labels, error)) return false;
+    for (const auto &label : labels) {
+        const QRectF b = imageBounds();
+        addBox(QRectF(label.normalizedRect.x() * b.width(),
+                      label.normalizedRect.y() * b.height(),
+                      label.normalizedRect.width() * b.width(),
+                      label.normalizedRect.height() * b.height()), label.classId);
+    }
+    fitImage();
+    Q_EMIT statusMessage(QString("%1 · %2 个标注框").arg(QFileInfo(path).fileName()).arg(labels.size()));
+    return true;
+}
+
+bool AnnotationView::save(QString *error)
+{
+    if (m_imagePath.isEmpty()) return true;
+    const QRectF bounds = imageBounds();
+    QVector<YoloAnnotation> labels;
+    for (QGraphicsItem *item : m_scene->items()) {
+        auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
+        if (!rect || rect == m_preview) continue;
+        const QRectF r = rect->sceneBoundingRect().intersected(bounds);
+        if (r.width() < 2 || r.height() < 2) continue;
+        labels.append({rect->data(ClassRole).toInt(),
+                       QRectF(r.x() / bounds.width(), r.y() / bounds.height(),
+                              r.width() / bounds.width(), r.height() / bounds.height())});
+    }
+    return DatasetManager::writeYolo(labelPath(), labels, error);
+}
+
+void AnnotationView::addBox(const QRectF &rect, int classId)
+{
+    auto *item = new ResizeRectItem(rect.normalized().intersected(imageBounds()), imageBounds());
+    m_scene->addItem(item);
+    item->setPen(QPen(QColor("#40d9ff"), 2));
+    item->setBrush(QColor(64, 217, 255, 35));
+    item->setData(ClassRole, classId);
+    item->setToolTip(QString("类别 %1 · 拖动移动 · Delete 删除").arg(classId));
+}
+
+void AnnotationView::setCurrentClass(int classId)
+{
+    m_currentClass = qMax(0, classId);
+    for (QGraphicsItem *item : m_scene->selectedItems()) {
+        if (auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item)) {
+            rect->setData(ClassRole, m_currentClass);
+            rect->setToolTip(QString("类别 %1").arg(m_currentClass));
+            Q_EMIT annotationChanged();
+        }
+    }
+}
+
+void AnnotationView::deleteSelected()
+{
+    const auto selected = m_scene->selectedItems();
+    for (QGraphicsItem *item : selected) if (item != m_imageItem) delete item;
+    if (!selected.isEmpty()) Q_EMIT annotationChanged();
+}
+
+void AnnotationView::fitImage()
+{
+    if (m_imageItem) fitInView(m_imageItem, Qt::KeepAspectRatio);
+}
+
+void AnnotationView::rotateImage(qreal degrees) { rotate(degrees); }
+QString AnnotationView::imagePath() const { return m_imagePath; }
+int AnnotationView::boxCount() const
+{
+    int result = 0;
+    for (QGraphicsItem *item : m_scene->items())
+        if (qgraphicsitem_cast<QGraphicsRectItem *>(item) && item != m_preview) ++result;
+    return result;
+}
+
+QVector<YoloAnnotation> AnnotationView::annotations() const
+{
+    QVector<YoloAnnotation> result;
+    const QRectF bounds = imageBounds();
+    if (bounds.isEmpty()) return result;
+    for (QGraphicsItem *item : m_scene->items()) {
+        auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
+        if (!rect || rect == m_preview) continue;
+        const QRectF r = rect->sceneBoundingRect().intersected(bounds);
+        if (r.width() < 2 || r.height() < 2) continue;
+        result.append({rect->data(ClassRole).toInt(),
+                       QRectF(r.x() / bounds.width(), r.y() / bounds.height(),
+                              r.width() / bounds.width(), r.height() / bounds.height())});
+    }
+    return result;
+}
+QString AnnotationView::labelPath() const
+{
+    const QFileInfo image(m_imagePath);
+    return image.dir().filePath(image.completeBaseName() + ".txt");
+}
+QRectF AnnotationView::imageBounds() const { return m_imageItem ? m_imageItem->sceneBoundingRect() : QRectF(); }
+
+void AnnotationView::wheelEvent(QWheelEvent *event)
+{
+    const qreal factor = event->angleDelta().y() > 0 ? 1.15 : 1.0 / 1.15;
+    scale(factor, factor);
+}
+
+void AnnotationView::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::MiddleButton) {
+        m_panning = true; m_lastPan = event->pos(); setCursor(Qt::ClosedHandCursor); return;
+    }
+    if (event->button() == Qt::LeftButton && m_imageItem) {
+        const QPointF scenePos = mapToScene(event->pos());
+        if (imageBounds().contains(scenePos) && itemAt(event->pos()) == m_imageItem) {
+            m_drawing = true;
+            m_startScene = scenePos;
+            m_preview = m_scene->addRect(QRectF(scenePos, scenePos), QPen(QColor("#ffcb4c"), 2, Qt::DashLine));
+            return;
+        }
+    }
+    QGraphicsView::mousePressEvent(event);
+}
+
+void AnnotationView::mouseMoveEvent(QMouseEvent *event)
+{
+    if (m_panning) {
+        const QPoint delta = event->pos() - m_lastPan;
+        m_lastPan = event->pos();
+        horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta.x());
+        verticalScrollBar()->setValue(verticalScrollBar()->value() - delta.y());
+        return;
+    }
+    if (m_drawing && m_preview) {
+        const QPointF point = mapToScene(event->pos());
+        m_preview->setRect(QRectF(m_startScene, point).normalized().intersected(imageBounds()));
+        return;
+    }
+    QGraphicsView::mouseMoveEvent(event);
+}
+
+void AnnotationView::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::MiddleButton) {
+        m_panning = false; unsetCursor(); return;
+    }
+    if (m_drawing && event->button() == Qt::LeftButton) {
+        const QRectF rect = m_preview->rect();
+        delete m_preview; m_preview = nullptr; m_drawing = false;
+        if (rect.width() >= 4 && rect.height() >= 4) {
+            addBox(rect, m_currentClass);
+            Q_EMIT annotationChanged();
+        }
+        return;
+    }
+    QGraphicsView::mouseReleaseEvent(event);
+}
+
+void AnnotationView::keyPressEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Delete) { deleteSelected(); return; }
+    QGraphicsView::keyPressEvent(event);
+}

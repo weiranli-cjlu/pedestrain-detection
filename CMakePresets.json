@@ -1,0 +1,79 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "wsl-debug",
+      "displayName": "WSL Debug",
+      "description": "WSL/Linux Debug build using the system Qt and OpenCV",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/wsl-debug",
+      "environment": {
+        "CPATH": "",
+        "CPLUS_INCLUDE_PATH": "",
+        "C_INCLUDE_PATH": ""
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_TESTING": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "wsl-release",
+      "displayName": "WSL Release",
+      "description": "WSL/Linux Release build using the system Qt and OpenCV",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/wsl-release",
+      "environment": {
+        "CPATH": "",
+        "CPLUS_INCLUDE_PATH": "",
+        "C_INCLUDE_PATH": ""
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "wsl-debug",
+      "configurePreset": "wsl-debug",
+      "jobs": 4
+    },
+    {
+      "name": "wsl-release",
+      "configurePreset": "wsl-release",
+      "jobs": 4
+    },
+    {
+      "name": "wsl-python",
+      "configurePreset": "wsl-debug",
+      "targets": [
+        "QtYoloPythonEnvironment"
+      ]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "wsl-debug",
+      "configurePreset": "wsl-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "wsl-release",
+      "configurePreset": "wsl-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

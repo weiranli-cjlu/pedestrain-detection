@@ -1,0 +1,577 @@
+#include "mainwindow.h"
+
+#include "dataset/datasetmanager.h"
+
+#include <QComboBox>
+#include <QDateTime>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
+#include <QFile>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QStatusBar>
+#include <QSplitter>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QStackedWidget>
+#include <QStandardPaths>
+#include <QTableWidget>
+#include <QTabWidget>
+#include <QToolBar>
+#include <QVBoxLayout>
+
+namespace {
+QPushButton *button(const QString &text, const char *style = nullptr)
+{
+    auto *b = new QPushButton(text);
+    if (style) b->setProperty("kind", style);
+    return b;
+}
+}
+
+MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_paths(RuntimePaths::discover())
+{
+    setWindowTitle("Qt YOLO 图像标注、训练与推理系统");
+    resize(1440, 900);
+    setMinimumSize(1100, 700);
+
+    QString error;
+    if (!m_database.initialize(&error))
+        QMessageBox::critical(this, "数据库初始化失败", error);
+
+    auto *central = new QWidget;
+    auto *root = new QVBoxLayout(central);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+    auto *body = new QSplitter;
+    m_navigation = new QListWidget;
+    m_navigation->setObjectName("navigation");
+    m_navigation->setFixedWidth(190);
+    m_navigation->addItems({"▣  数据集管理", "▧  图像标注", "▶  模型训练",
+                            "◇  导出与量化", "◎  图像推理", "≡  历史记录"});
+    m_navigation->setCurrentRow(0);
+    m_pages = new QStackedWidget;
+    m_pages->addWidget(createDatasetPage());
+    m_pages->addWidget(createAnnotationPage());
+    m_pages->addWidget(createTrainPage());
+    m_pages->addWidget(createQuantizePage());
+    m_pages->addWidget(createInferPage());
+    m_pages->addWidget(createHistoryPage());
+    body->addWidget(m_navigation);
+    body->addWidget(m_pages);
+    body->setStretchFactor(1, 1);
+    root->addWidget(body, 1);
+
+    auto *logPanel = new QWidget;
+    auto *logLayout = new QVBoxLayout(logPanel);
+    logLayout->setContentsMargins(12, 4, 12, 8);
+    auto *logHeader = new QHBoxLayout;
+    logHeader->addWidget(new QLabel("系统日志"));
+    m_busy = new QProgressBar;
+    m_busy->setMaximumWidth(180);
+    m_busy->setRange(0, 1);
+    m_busy->setValue(1);
+    logHeader->addStretch();
+    logHeader->addWidget(m_busy);
+    logLayout->addLayout(logHeader);
+    m_log = new QPlainTextEdit;
+    m_log->setReadOnly(true);
+    m_log->setMaximumHeight(125);
+    logLayout->addWidget(m_log);
+    root->addWidget(logPanel);
+    setCentralWidget(central);
+
+    setStyleSheet(R"(
+        QMainWindow,QWidget { background:#10131a; color:#e8edf5; font:14px "Microsoft YaHei UI"; }
+        #navigation { background:#171b25; border:0; padding:16px 8px; font-size:15px; }
+        #navigation::item { padding:14px 12px; margin:3px; border-radius:7px; }
+        #navigation::item:selected { background:#176b87; color:white; }
+        QGroupBox { border:1px solid #303746; border-radius:8px; margin-top:12px; padding:14px; font-weight:600; }
+        QGroupBox::title { subcontrol-origin:margin; left:12px; padding:0 6px; }
+        QPushButton { background:#253044; border:1px solid #3a465a; border-radius:6px; padding:7px 14px; }
+        QPushButton:hover { background:#34435c; }
+        QPushButton[kind="primary"] { background:#147c9e; border-color:#2ac6ef; }
+        QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QPlainTextEdit,QListWidget,QTableWidget {
+            background:#181d27; border:1px solid #343c4b; border-radius:5px; padding:5px;
+        }
+        QHeaderView::section { background:#222938; padding:7px; border:0; }
+        QProgressBar { border:1px solid #343c4b; border-radius:4px; text-align:center; }
+        QProgressBar::chunk { background:#2ac6ef; }
+    )");
+
+    connect(m_navigation, &QListWidget::currentRowChanged, m_pages, &QStackedWidget::setCurrentIndex);
+    connect(m_navigation, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row == 5) refreshHistory();
+    });
+    auto connectProcess = [this](ProcessManager &process, const QString &name) {
+        connect(&process, &ProcessManager::output, this, &MainWindow::appendLog);
+        connect(&process, &ProcessManager::started, this, [this, name] {
+            m_busy->setRange(0, 0); appendLog(name + "已启动");
+        });
+        connect(&process, &ProcessManager::finished, this, [this, name](bool ok, int code) {
+            m_busy->setRange(0, 1); m_busy->setValue(1);
+            appendLog(QString("%1%2（退出码 %3）").arg(name, ok ? "完成" : "失败").arg(code));
+        });
+    };
+    connectProcess(m_trainProcess, "训练任务");
+    connectProcess(m_quantizeProcess, "模型处理");
+    connect(&m_trainProcess, &ProcessManager::structuredResult,
+            this, &MainWindow::handleTrainResult);
+    connect(&m_quantizeProcess, &ProcessManager::structuredResult,
+            this, &MainWindow::handleModelResult);
+    connect(&m_trainProcess, &ProcessManager::finished, this, [this](bool ok, int) {
+        const QString logPath = QDir(m_paths.runsDir()).filePath("latest.log");
+        QFile log(logPath);
+        if (log.open(QIODevice::WriteOnly | QIODevice::Text))
+            log.write(m_trainLogBuffer.toUtf8());
+        if (!ok && m_currentTrainTaskId > 0) {
+            QString error;
+            m_database.finishTrainTask(m_currentTrainTaskId, "failed", {}, &error);
+        }
+    });
+    connect(&m_trainProcess, &ProcessManager::output, this, [this](const QString &text) {
+        m_trainLogBuffer += text;
+    });
+    refreshClasses();
+    appendLog("应用已就绪 · 数据库：" + m_database.path());
+    appendLog("可执行文件：" + m_paths.executablePath());
+    appendLog("项目根目录：" + m_paths.projectRoot());
+    appendLog("uv：" + m_paths.uvProgram());
+    appendLog("OpenCV DNN：已启用");
+}
+
+QWidget *MainWindow::pathRow(const QString &labelText, QLineEdit **edit, bool directory, const QString &filter)
+{
+    auto *w = new QWidget;
+    auto *layout = new QHBoxLayout(w);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(new QLabel(labelText));
+    *edit = new QLineEdit;
+    layout->addWidget(*edit, 1);
+    auto *browse = button("浏览…");
+    layout->addWidget(browse);
+    connect(browse, &QPushButton::clicked, this, [this, edit, directory, filter] {
+        const QString value = directory
+            ? QFileDialog::getExistingDirectory(this, "选择目录", (*edit)->text())
+            : QFileDialog::getOpenFileName(this, "选择文件", (*edit)->text(), filter);
+        if (!value.isEmpty()) (*edit)->setText(value);
+    });
+    return w;
+}
+
+QWidget *MainWindow::createDatasetPage()
+{
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    auto *title = new QLabel("<h2>数据集管理</h2><span style='color:#94a0b5'>导入图片、管理类别并生成标准 YOLO 数据集</span>");
+    layout->addWidget(title);
+    layout->addWidget(pathRow("图片目录", &m_sourceDir, true));
+    auto *actions = new QHBoxLayout;
+    auto *scan = button("扫描图片", "primary");
+    auto *addClass = button("新增类别");
+    auto *renameClass = button("重命名");
+    auto *deleteClass = button("删除类别");
+    actions->addWidget(scan); actions->addStretch();
+    actions->addWidget(addClass); actions->addWidget(renameClass); actions->addWidget(deleteClass);
+    layout->addLayout(actions);
+    auto *split = new QSplitter;
+    m_images = new QListWidget;
+    m_images->setViewMode(QListView::IconMode);
+    m_images->setIconSize(QSize(120, 90));
+    m_images->setResizeMode(QListView::Adjust);
+    m_classes = new QListWidget;
+    split->addWidget(m_images); split->addWidget(m_classes);
+    split->setStretchFactor(0, 4); split->setStretchFactor(1, 1);
+    layout->addWidget(split, 1);
+    auto *exportGroup = new QGroupBox("训练集 / 验证集导出");
+    auto *exportLayout = new QHBoxLayout(exportGroup);
+    m_trainRatio = new QDoubleSpinBox; m_trainRatio->setRange(.1, .95); m_trainRatio->setValue(.8); m_trainRatio->setSingleStep(.05);
+    m_seed = new QSpinBox; m_seed->setRange(0, 999999); m_seed->setValue(42);
+    m_exportDir = new QLineEdit(QDir(m_paths.dataDir()).filePath("yolo_dataset"));
+    auto *chooseExport = button("选择目录");
+    auto *doExport = button("生成数据集", "primary");
+    exportLayout->addWidget(new QLabel("训练比例")); exportLayout->addWidget(m_trainRatio);
+    exportLayout->addWidget(new QLabel("随机种子")); exportLayout->addWidget(m_seed);
+    exportLayout->addWidget(m_exportDir, 1); exportLayout->addWidget(chooseExport); exportLayout->addWidget(doExport);
+    layout->addWidget(exportGroup);
+
+    connect(scan, &QPushButton::clicked, this, [this] {
+        m_images->clear(); m_annotationImages->clear();
+        const QStringList paths = DatasetManager::scanImages(m_sourceDir->text());
+        QString databaseError;
+        m_currentDatasetId = m_database.upsertDataset(
+            QFileInfo(m_sourceDir->text()).fileName(), m_sourceDir->text(), &databaseError);
+        for (const QString &path : paths) {
+            const QImage image(path);
+            m_database.upsertImage(m_currentDatasetId, path, image.width(), image.height(), &databaseError);
+            auto *item = new QListWidgetItem(QIcon(path), QFileInfo(path).fileName());
+            item->setData(Qt::UserRole, path);
+            m_images->addItem(item);
+            auto *annotationItem = new QListWidgetItem(QFileInfo(path).fileName());
+            annotationItem->setData(Qt::UserRole, path);
+            m_annotationImages->addItem(annotationItem);
+        }
+        appendLog(QString("已扫描 %1 张图片").arg(paths.size()));
+    });
+    connect(addClass, &QPushButton::clicked, this, [this] {
+        bool ok = false; const QString name = QInputDialog::getText(this, "新增类别", "类别名称", QLineEdit::Normal, {}, &ok).trimmed();
+        if (!ok || name.isEmpty()) return;
+        QSqlQuery q(m_database.database());
+        q.prepare("INSERT INTO class_info(name,class_index) SELECT ?,COALESCE(MAX(class_index),-1)+1 FROM class_info");
+        q.addBindValue(name);
+        if (!q.exec()) QMessageBox::warning(this, "新增失败", q.lastError().text());
+        refreshClasses();
+    });
+    connect(renameClass, &QPushButton::clicked, this, [this] {
+        if (!m_classes->currentItem()) return;
+        bool ok = false; const QString name = QInputDialog::getText(this, "重命名类别", "新名称", QLineEdit::Normal, m_classes->currentItem()->text(), &ok).trimmed();
+        if (!ok || name.isEmpty()) return;
+        QSqlQuery q(m_database.database()); q.prepare("UPDATE class_info SET name=? WHERE id=?");
+        q.addBindValue(name); q.addBindValue(m_classes->currentItem()->data(Qt::UserRole));
+        if (!q.exec()) QMessageBox::warning(this, "重命名失败", q.lastError().text());
+        refreshClasses();
+    });
+    connect(deleteClass, &QPushButton::clicked, this, [this] {
+        if (!m_classes->currentItem()) return;
+        QSqlQuery used(m_database.database()); used.prepare("SELECT COUNT(*) FROM annotation WHERE class_id=?");
+        used.addBindValue(m_classes->currentItem()->data(Qt::UserRole)); used.exec(); used.next();
+        if (used.value(0).toInt() > 0) { QMessageBox::warning(this, "无法删除", "该类别仍被标注引用。"); return; }
+        QSqlQuery q(m_database.database()); q.prepare("DELETE FROM class_info WHERE id=?");
+        q.addBindValue(m_classes->currentItem()->data(Qt::UserRole)); q.exec(); refreshClasses();
+    });
+    connect(chooseExport, &QPushButton::clicked, this, [this] {
+        const QString p = QFileDialog::getExistingDirectory(this, "导出目录", m_exportDir->text());
+        if (!p.isEmpty()) m_exportDir->setText(p);
+    });
+    connect(doExport, &QPushButton::clicked, this, [this] {
+        QStringList images, classes;
+        for (int i=0;i<m_images->count();++i) images << m_images->item(i)->data(Qt::UserRole).toString();
+        QSqlQuery q(m_database.database()); q.exec("SELECT name FROM class_info ORDER BY class_index");
+        while(q.next()) classes << q.value(0).toString();
+        QString yaml, error;
+        if (!DatasetManager::exportDataset(images, classes, m_exportDir->text(), m_trainRatio->value(), m_seed->value(), &yaml, &error)) {
+            QMessageBox::warning(this, "导出失败", error); return;
+        }
+        m_yamlPath->setText(yaml); appendLog("数据集已生成：" + yaml);
+    });
+    return page;
+}
+
+QWidget *MainWindow::createAnnotationPage()
+{
+    auto *page = new QWidget; auto *layout = new QVBoxLayout(page);
+    layout->addWidget(new QLabel("<h2>图像标注</h2>"));
+    auto *tools = new QHBoxLayout;
+    m_annotationClass = new QComboBox;
+    auto *save = button("保存标注", "primary"), *remove = button("删除选中"), *fit = button("适应窗口"), *left = button("↶ 旋转"), *right = button("↷ 旋转");
+    tools->addWidget(new QLabel("当前类别")); tools->addWidget(m_annotationClass);
+    tools->addWidget(save); tools->addWidget(remove); tools->addWidget(fit); tools->addWidget(left); tools->addWidget(right); tools->addStretch();
+    layout->addLayout(tools);
+    auto *split = new QSplitter;
+    m_annotationImages = new QListWidget;
+    m_annotation = new AnnotationView;
+    split->addWidget(m_annotationImages); split->addWidget(m_annotation);
+    split->setStretchFactor(1, 1); m_annotationImages->setMaximumWidth(240);
+    layout->addWidget(split, 1);
+    connect(m_annotationImages, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *current) {
+        if (!current) return; QString error;
+        if (!m_annotation->imagePath().isEmpty()) saveCurrentAnnotationsToDatabase();
+        if (!m_annotation->loadImage(current->data(Qt::UserRole).toString(), &error)) QMessageBox::warning(this, "加载失败", error);
+    });
+    connect(m_annotationClass, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        if (index >= 0) m_annotation->setCurrentClass(m_annotationClass->itemData(index).toInt());
+    });
+    connect(save, &QPushButton::clicked, this, [this] {
+        QString e;
+        if (!m_annotation->save(&e)) QMessageBox::warning(this,"保存失败",e);
+        else { saveCurrentAnnotationsToDatabase(); appendLog("标注已保存并同步到数据库"); }
+    });
+    connect(remove, &QPushButton::clicked, m_annotation, &AnnotationView::deleteSelected);
+    connect(fit, &QPushButton::clicked, m_annotation, &AnnotationView::fitImage);
+    connect(left, &QPushButton::clicked, this, [this]{ m_annotation->rotateImage(-90); });
+    connect(right, &QPushButton::clicked, this, [this]{ m_annotation->rotateImage(90); });
+    connect(m_annotation, &AnnotationView::statusMessage, this, [this](const QString &message) {
+        statusBar()->showMessage(message);
+    });
+    return page;
+}
+
+QWidget *MainWindow::createTrainPage()
+{
+    auto *page = new QWidget; auto *layout = new QVBoxLayout(page);
+    layout->addWidget(new QLabel("<h2>YOLO 模型训练</h2><span style='color:#94a0b5'>Qt 使用 QProcess 调用 uv 管理的 Python 环境</span>"));
+    layout->addWidget(pathRow("dataset.yaml", &m_yamlPath, false, "YAML (*.yaml *.yml)"));
+    auto *formGroup = new QGroupBox("训练参数"); auto *form = new QFormLayout(formGroup);
+    m_modelPreset = new QComboBox; m_modelPreset->addItems({"yolov8n.pt","yolo11n.pt","自定义模型"});
+    m_customModelPath = new QLineEdit; m_customModelPath->setEnabled(false);
+    auto *customRow = new QWidget; auto *customLayout = new QHBoxLayout(customRow);
+    customLayout->setContentsMargins(0,0,0,0); customLayout->addWidget(m_customModelPath);
+    auto *customBrowse = button("浏览…"); customLayout->addWidget(customBrowse);
+    m_epochs = new QSpinBox; m_epochs->setRange(1,10000); m_epochs->setValue(100);
+    m_batch = new QSpinBox; m_batch->setRange(1,512); m_batch->setValue(16);
+    m_imageSize = new QSpinBox; m_imageSize->setRange(128,2048); m_imageSize->setSingleStep(32); m_imageSize->setValue(640);
+    m_device = new QComboBox; m_device->addItems({"cpu","0"});
+    form->addRow("基础模型",m_modelPreset); form->addRow("自定义模型",customRow);
+    form->addRow("Epochs",m_epochs); form->addRow("Batch",m_batch); form->addRow("输入尺寸",m_imageSize); form->addRow("设备",m_device);
+    layout->addWidget(formGroup); layout->addStretch();
+    auto *buttons = new QHBoxLayout; auto *start=button("开始训练","primary"), *stop=button("停止训练");
+    buttons->addStretch(); buttons->addWidget(start); buttons->addWidget(stop); layout->addLayout(buttons);
+    connect(m_modelPreset, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        m_customModelPath->setEnabled(index == m_modelPreset->count() - 1);
+    });
+    connect(customBrowse, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, "选择基础模型", {}, "PyTorch (*.pt)");
+        if (!path.isEmpty()) m_customModelPath->setText(path);
+    });
+    connect(start,&QPushButton::clicked,this,[this]{
+        const QString model = m_modelPreset->currentIndex() == m_modelPreset->count() - 1
+            ? m_customModelPath->text() : m_modelPreset->currentText();
+        QString validationError;
+        QStringList required{m_yamlPath->text()};
+        if (m_modelPreset->currentIndex() == m_modelPreset->count() - 1) required << model;
+        if (!validatePythonTask("train_yolo.py", required, &validationError)) {
+            QMessageBox::warning(this, "无法开始训练", validationError); return;
+        }
+        QDir().mkpath(m_paths.runsDir());
+        m_trainLogBuffer.clear();
+        const QStringList args={"run","python",m_paths.scriptPath("train_yolo.py"),"--data",m_yamlPath->text(),"--model",model,
+            "--epochs",QString::number(m_epochs->value()),"--batch",QString::number(m_batch->value()),"--imgsz",QString::number(m_imageSize->value()),
+            "--device",m_device->currentText(),"--project",m_paths.runsDir()};
+        const QJsonObject parameters{{"data",m_yamlPath->text()},{"model",model},{"epochs",m_epochs->value()},
+            {"batch",m_batch->value()},{"imgsz",m_imageSize->value()},{"device",m_device->currentText()}};
+        QString databaseError;
+        m_currentTrainTaskId = m_database.createTrainTask(
+            m_yamlPath->text(), QString::fromUtf8(QJsonDocument(parameters).toJson(QJsonDocument::Compact)),
+            QDir(m_paths.runsDir()).filePath("latest.log"), &databaseError);
+        m_trainProcess.start("YOLO 训练",m_paths.uvProgram(),args,m_paths.projectRoot(),pythonEnvironment());
+    });
+    connect(stop,&QPushButton::clicked,&m_trainProcess,&ProcessManager::stop);
+    return page;
+}
+
+QWidget *MainWindow::createQuantizePage()
+{
+    auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
+    layout->addWidget(new QLabel("<h2>ONNX 导出与 INT8 量化</h2>"));
+    layout->addWidget(pathRow("PyTorch 模型",&m_ptPath,false,"PyTorch (*.pt)"));
+    layout->addWidget(pathRow("FP32 ONNX",&m_onnxPath,false,"ONNX (*.onnx)"));
+    layout->addWidget(pathRow("校准图片目录",&m_calibrationDir,true));
+    auto *buttons=new QHBoxLayout; auto *exportButton=button("导出 ONNX","primary"), *quantizeButton=button("静态 INT8 量化"), *validate=button("验证模型");
+    buttons->addWidget(exportButton); buttons->addWidget(quantizeButton); buttons->addWidget(validate); buttons->addStretch(); layout->addLayout(buttons); layout->addStretch();
+    connect(exportButton,&QPushButton::clicked,this,[this]{
+        QString error;
+        if (!validatePythonTask("export_onnx.py", {m_ptPath->text()}, &error)) { QMessageBox::warning(this,"无法导出",error); return; }
+        m_quantizeProcess.start("导出 ONNX",m_paths.uvProgram(),{"run","python",m_paths.scriptPath("export_onnx.py"),"--model",m_ptPath->text(),"--imgsz",QString::number(m_imageSize->value())},m_paths.projectRoot(),pythonEnvironment());
+    });
+    connect(quantizeButton,&QPushButton::clicked,this,[this]{
+        QString error;
+        if (!validatePythonTask("quantize_onnx.py", {m_onnxPath->text(),m_calibrationDir->text()}, &error)) { QMessageBox::warning(this,"无法量化",error); return; }
+        m_quantizeProcess.start("INT8 量化",m_paths.uvProgram(),{"run","python",m_paths.scriptPath("quantize_onnx.py"),"--model",m_onnxPath->text(),"--calibration",m_calibrationDir->text()},m_paths.projectRoot(),pythonEnvironment());
+    });
+    connect(validate,&QPushButton::clicked,this,[this]{
+        QString error;
+        if (!validatePythonTask("validate_onnx.py", {m_onnxPath->text()}, &error)) { QMessageBox::warning(this,"无法验证",error); return; }
+        m_quantizeProcess.start("验证 ONNX",m_paths.uvProgram(),{"run","python",m_paths.scriptPath("validate_onnx.py"),"--model",m_onnxPath->text()},m_paths.projectRoot(),pythonEnvironment());
+    });
+    return page;
+}
+
+QWidget *MainWindow::createInferPage()
+{
+    auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
+    layout->addWidget(new QLabel("<h2>C++ 图像推理</h2><span style='color:#94a0b5'>OpenCV DNN 加载 ONNX，执行预处理、NMS 与结果持久化</span>"));
+    layout->addWidget(pathRow("ONNX 模型",&m_inferModel,false,"ONNX (*.onnx)"));
+    layout->addWidget(pathRow("待检测图片",&m_inferImage,false,"Images (*.jpg *.jpeg *.png *.bmp)"));
+    auto *settings=new QHBoxLayout; m_confidence=new QDoubleSpinBox; m_confidence->setRange(.01,.99); m_confidence->setValue(.25); m_confidence->setSingleStep(.05);
+    m_nms=new QDoubleSpinBox; m_nms->setRange(.01,.99); m_nms->setValue(.45); m_nms->setSingleStep(.05);
+    m_inferButton=button("开始推理","primary");
+    settings->addWidget(new QLabel("置信度")); settings->addWidget(m_confidence); settings->addWidget(new QLabel("NMS")); settings->addWidget(m_nms); settings->addWidget(m_inferButton); settings->addStretch(); layout->addLayout(settings);
+    auto *previews=new QSplitter; m_originalPreview=new QLabel("原始图像"); m_resultPreview=new QLabel("检测结果");
+    for(auto *label:{m_originalPreview,m_resultPreview}){ label->setAlignment(Qt::AlignCenter); label->setMinimumHeight(260); label->setStyleSheet("border:1px solid #343c4b;background:#080a0e;"); }
+    previews->addWidget(m_originalPreview); previews->addWidget(m_resultPreview); layout->addWidget(previews,1);
+    m_resultTable=new QTableWidget(0,7); m_resultTable->setHorizontalHeaderLabels({"类别","置信度","x","y","w","h","模型"}); m_resultTable->horizontalHeader()->setStretchLastSection(true); layout->addWidget(m_resultTable);
+    connect(m_inferButton,&QPushButton::clicked,this,[this]{
+        QString error; QImage image(m_inferImage->text());
+        if(image.isNull()){ QMessageBox::warning(this,"图片无效","请选择可读取的图片"); return; }
+        m_originalPreview->setPixmap(QPixmap::fromImage(image).scaled(m_originalPreview->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation));
+        m_detector.setClassNames(classNames());
+        if(!m_detector.load(m_inferModel->text(),&error)){ QMessageBox::warning(this,"模型加载失败",error); return; }
+        QImage rendered; const auto detections=m_detector.detect(image,m_confidence->value(),m_nms->value(),&rendered,&error);
+        if(!error.isEmpty()){ QMessageBox::warning(this,"推理失败",error); return; }
+        m_resultPreview->setPixmap(QPixmap::fromImage(rendered).scaled(m_resultPreview->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation));
+        const QString resultDir=m_paths.resultsDir(); QDir().mkpath(resultDir);
+        const QString resultPath=QDir(resultDir).filePath(QFileInfo(m_inferImage->text()).completeBaseName()+"_"+QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")+".jpg");
+        rendered.save(resultPath);
+        const qint64 task=m_database.createInferenceTask(m_inferImage->text(),resultPath,m_inferModel->text(),&error);
+        m_resultTable->setRowCount(0);
+        for(const auto &d:detections){ const int row=m_resultTable->rowCount(); m_resultTable->insertRow(row);
+            const QStringList values={d.className,QString::number(d.confidence,'f',3),QString::number(d.box.x()),QString::number(d.box.y()),QString::number(d.box.width()),QString::number(d.box.height()),QFileInfo(m_inferModel->text()).fileName()};
+            for(int c=0;c<values.size();++c)m_resultTable->setItem(row,c,new QTableWidgetItem(values[c]));
+            QVariantMap map{{"classId",d.classId},{"className",d.className},{"confidence",d.confidence},{"x",d.box.x()},{"y",d.box.y()},{"w",d.box.width()},{"h",d.box.height()}};
+            m_database.addDetection(task,map,&error);
+        }
+        appendLog(QString("推理完成：%1 个检测结果，已保存 %2").arg(detections.size()).arg(resultPath));
+    });
+    return page;
+}
+
+QWidget *MainWindow::createHistoryPage()
+{
+    auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
+    auto *bar=new QHBoxLayout; bar->addWidget(new QLabel("<h2>训练、模型与推理历史</h2>")); bar->addStretch(); auto *refresh=button("刷新"); bar->addWidget(refresh); layout->addLayout(bar);
+    auto *tabs = new QTabWidget;
+    m_history=new QTableWidget(0,6); m_history->setHorizontalHeaderLabels({"时间","图片","模型","结果图片","检测数","ID"}); m_history->horizontalHeader()->setStretchLastSection(true); layout->addWidget(m_history);
+    m_trainHistory=new QTableWidget(0,7); m_trainHistory->setHorizontalHeaderLabels({"开始时间","状态","Precision","Recall","mAP50","mAP50-95","ID"});
+    m_modelHistory=new QTableWidget(0,7); m_modelHistory->setHorizontalHeaderLabels({"时间","名称","格式","精度","路径","大小","ID"});
+    tabs->addTab(m_trainHistory,"训练记录"); tabs->addTab(m_modelHistory,"模型记录"); tabs->addTab(m_history,"推理记录");
+    layout->removeWidget(m_history);
+    layout->addWidget(tabs);
+    connect(refresh,&QPushButton::clicked,this,&MainWindow::refreshHistory); return page;
+}
+
+void MainWindow::appendLog(const QString &text)
+{
+    m_log->appendPlainText(QDateTime::currentDateTime().toString("[hh:mm:ss] ") + text.trimmed());
+}
+
+void MainWindow::refreshClasses()
+{
+    if(!m_classes || !m_annotationClass)return;
+    m_classes->clear(); m_annotationClass->clear();
+    QSqlQuery q(m_database.database()); q.exec("SELECT id,name,class_index FROM class_info ORDER BY class_index");
+    while(q.next()){ auto *item=new QListWidgetItem(QString("%1  %2").arg(q.value(2).toInt()).arg(q.value(1).toString())); item->setData(Qt::UserRole,q.value(0)); m_classes->addItem(item);
+        m_annotationClass->addItem(QString("%1 · %2").arg(q.value(2).toInt()).arg(q.value(1).toString()),q.value(2)); }
+}
+
+void MainWindow::refreshHistory()
+{
+    auto fill = [](QTableWidget *table, QSqlQuery &query, int columns) {
+        table->setRowCount(0);
+        while(query.next()) {
+            const int row=table->rowCount(); table->insertRow(row);
+            for(int c=0;c<columns;++c) table->setItem(row,c,new QTableWidgetItem(query.value(c).toString()));
+        }
+    };
+    QSqlQuery inference(m_database.database());
+    inference.exec("SELECT t.created_at,t.image_path,t.model_path,t.result_path,COUNT(d.id),t.id FROM inference_task t LEFT JOIN detection d ON d.task_id=t.id GROUP BY t.id ORDER BY t.id DESC");
+    fill(m_history,inference,6);
+    QSqlQuery training(m_database.database());
+    training.exec("SELECT started_at,status,precision,recall,map50,map5095,id FROM train_task ORDER BY id DESC");
+    fill(m_trainHistory,training,7);
+    QSqlQuery models(m_database.database());
+    models.exec("SELECT created_at,name,format,precision_type,path,file_size,id FROM model ORDER BY id DESC");
+    fill(m_modelHistory,models,7);
+}
+
+bool MainWindow::validatePythonTask(const QString &script, const QStringList &requiredPaths,
+                                    QString *error) const
+{
+    if (!m_paths.hasPythonResources() || !QFileInfo::exists(m_paths.scriptPath(script))) {
+        if (error) *error = "无法定位 Python 资源目录。\n项目根目录：" + m_paths.projectRoot()
+            + "\n脚本：" + m_paths.scriptPath(script);
+        return false;
+    }
+    if (m_paths.uvProgram() == "uv" && QStandardPaths::findExecutable("uv").isEmpty()) {
+        if (error) *error = "未找到 uv，请安装 uv，或在项目 .tools/uv/ 下提供 Linux 可执行文件 uv。";
+        return false;
+    }
+    for (const QString &path : requiredPaths) {
+        if (path.trimmed().isEmpty() || !QFileInfo::exists(path)) {
+            if (error) *error = "所需文件或目录不存在：" + path;
+            return false;
+        }
+    }
+    return true;
+}
+
+QProcessEnvironment MainWindow::pythonEnvironment() const
+{
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("UV_CACHE_DIR", m_paths.cacheDir());
+    environment.insert("UV_PROJECT_ENVIRONMENT", QDir(m_paths.projectRoot()).filePath(".venv"));
+    environment.insert("PYTHONUNBUFFERED", "1");
+    environment.insert("QTYOLO_PROJECT_ROOT", m_paths.projectRoot());
+    return environment;
+}
+
+QStringList MainWindow::classNames() const
+{
+    QStringList names;
+    QSqlQuery query(m_database.database());
+    query.exec("SELECT name FROM class_info ORDER BY class_index");
+    while (query.next()) names << query.value(0).toString();
+    return names;
+}
+
+void MainWindow::saveCurrentAnnotationsToDatabase()
+{
+    if (m_annotation->imagePath().isEmpty()) return;
+    const QImage image(m_annotation->imagePath());
+    QString error;
+    if (m_currentDatasetId < 0)
+        m_currentDatasetId = m_database.upsertDataset(
+            QFileInfo(m_annotation->imagePath()).dir().dirName(),
+            QFileInfo(m_annotation->imagePath()).absolutePath(), &error);
+    const qint64 imageId = m_database.upsertImage(
+        m_currentDatasetId, m_annotation->imagePath(), image.width(), image.height(), &error);
+    QVector<QVariantMap> items;
+    for (const auto &annotation : m_annotation->annotations()) {
+        items.append({{"classId",annotation.classId},{"x",annotation.normalizedRect.x()},
+                      {"y",annotation.normalizedRect.y()},{"w",annotation.normalizedRect.width()},
+                      {"h",annotation.normalizedRect.height()}});
+    }
+    if (!m_database.replaceAnnotations(imageId, items, &error))
+        appendLog("标注数据库同步失败：" + error);
+}
+
+void MainWindow::handleTrainResult(const QJsonObject &result)
+{
+    const QVariantMap metrics = result.toVariantMap();
+    QString error;
+    m_database.finishTrainTask(m_currentTrainTaskId, result.value("status").toString("completed"), metrics, &error);
+    for (const QString &key : {"best", "last"}) {
+        const QString path = result.value(key).toString();
+        if (path.isEmpty()) continue;
+        const QFileInfo file(path);
+        m_database.addModel(m_currentTrainTaskId,
+            {{"name",file.fileName()},{"format","pt"},{"precision","fp32"},{"path",file.absoluteFilePath()},
+             {"fileSize",file.exists() ? file.size() : 0},{"inputSize",m_imageSize->value()}}, &error);
+    }
+    appendLog("训练指标与模型已写入数据库");
+}
+
+void MainWindow::handleModelResult(const QJsonObject &result)
+{
+    const QString path = result.value("path").toString();
+    if (path.isEmpty()) return;
+    if (result.value("status").toString() == "valid") {
+        appendLog(QString("ONNX 验证通过，平均耗时 %1 ms").arg(result.value("average_ms").toDouble()));
+        return;
+    }
+    const QString precision = result.value("precision").toString();
+    if (precision == "fp32") m_onnxPath->setText(path);
+    QString error;
+    const QFileInfo file(path);
+    m_database.addModel(-1,
+        {{"name",file.fileName()},{"format",result.value("format").toString("onnx")},
+         {"precision",precision.isEmpty() ? "validated" : precision},{"path",file.absoluteFilePath()},
+         {"sourcePath",precision == "int8" ? result.value("source_model").toString(m_onnxPath->text()) : m_ptPath->text()},
+         {"inputSize",result.value("input_size").toInt(m_imageSize->value())},
+         {"fileSize",result.value("file_size").toVariant()}}, &error);
+    if (!error.isEmpty()) appendLog("模型登记失败：" + error);
+    else appendLog("模型信息已写入数据库：" + path);
+}

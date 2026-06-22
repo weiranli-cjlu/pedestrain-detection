@@ -1,0 +1,51 @@
+#pragma once
+
+#include "../dataset/datasetmanager.h"
+
+#include <QGraphicsView>
+
+class QGraphicsPixmapItem;
+class QGraphicsRectItem;
+
+class AnnotationView : public QGraphicsView
+{
+    Q_OBJECT
+public:
+    explicit AnnotationView(QWidget *parent = nullptr);
+
+    bool loadImage(const QString &path, QString *error = nullptr);
+    bool save(QString *error = nullptr);
+    void setCurrentClass(int classId);
+    void deleteSelected();
+    void fitImage();
+    void rotateImage(qreal degrees);
+    QString imagePath() const;
+    int boxCount() const;
+    QVector<YoloAnnotation> annotations() const;
+
+Q_SIGNALS:
+    void annotationChanged();
+    void statusMessage(const QString &message);
+
+protected:
+    void wheelEvent(QWheelEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+
+private:
+    void addBox(const QRectF &rect, int classId);
+    QString labelPath() const;
+    QRectF imageBounds() const;
+
+    QGraphicsScene *m_scene = nullptr;
+    QGraphicsPixmapItem *m_imageItem = nullptr;
+    QString m_imagePath;
+    int m_currentClass = 0;
+    bool m_drawing = false;
+    bool m_panning = false;
+    QPointF m_startScene;
+    QPoint m_lastPan;
+    QGraphicsRectItem *m_preview = nullptr;
+};
