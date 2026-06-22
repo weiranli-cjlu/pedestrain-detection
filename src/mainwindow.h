@@ -47,6 +47,8 @@ private:
     void handleTrainResult(const QJsonObject &result);
     void handleModelResult(const QJsonObject &result);
     void openImageViewer(const QString &title, const QImage &image);
+    void openTrainResult(qint64 taskId);
+    void restoreInferenceResult(qint64 taskId);
 
     RuntimePaths m_paths;
     DatabaseManager m_database;
@@ -96,5 +98,7 @@ private:
     QTableWidget *m_modelHistory = nullptr;
     qint64 m_currentDatasetId = -1;
     qint64 m_currentTrainTaskId = -1;
+    QString m_currentTrainResultDir;
+    QString m_currentTrainLogPath;
     QString m_trainLogBuffer;
 };

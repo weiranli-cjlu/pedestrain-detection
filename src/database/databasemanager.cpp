@@ -42,7 +42,7 @@ bool DatabaseManager::initialize(QString *error)
         "CREATE TABLE IF NOT EXISTS class_info(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, class_index INTEGER NOT NULL UNIQUE)",
         "CREATE TABLE IF NOT EXISTS image(id INTEGER PRIMARY KEY, dataset_id INTEGER, path TEXT NOT NULL UNIQUE, width INTEGER, height INTEGER, split TEXT, FOREIGN KEY(dataset_id) REFERENCES dataset(id) ON DELETE CASCADE)",
         "CREATE TABLE IF NOT EXISTS annotation(id INTEGER PRIMARY KEY, image_id INTEGER NOT NULL, class_id INTEGER NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(image_id) REFERENCES image(id) ON DELETE CASCADE, FOREIGN KEY(class_id) REFERENCES class_info(id))",
-        "CREATE TABLE IF NOT EXISTS train_task(id INTEGER PRIMARY KEY, dataset_id INTEGER, status TEXT NOT NULL, parameters_json TEXT, log_path TEXT, precision REAL, recall REAL, map50 REAL, map5095 REAL, started_at TEXT, finished_at TEXT)",
+        "CREATE TABLE IF NOT EXISTS train_task(id INTEGER PRIMARY KEY, dataset_id INTEGER, status TEXT NOT NULL, parameters_json TEXT, log_path TEXT, result_dir TEXT, precision REAL, recall REAL, map50 REAL, map5095 REAL, started_at TEXT, finished_at TEXT)",
         "CREATE TABLE IF NOT EXISTS model(id INTEGER PRIMARY KEY, train_task_id INTEGER, name TEXT NOT NULL, format TEXT NOT NULL, precision_type TEXT NOT NULL, path TEXT NOT NULL UNIQUE, source_model_path TEXT, input_size INTEGER, file_size INTEGER, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS inference_task(id INTEGER PRIMARY KEY, image_path TEXT NOT NULL, result_path TEXT, model_path TEXT NOT NULL, elapsed_ms REAL, created_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS detection(id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, class_id INTEGER, class_name TEXT, confidence REAL NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, FOREIGN KEY(task_id) REFERENCES inference_task(id) ON DELETE CASCADE)"
@@ -57,6 +57,7 @@ bool DatabaseManager::initialize(QString *error)
     if (!defaults.exec()) return false;
     QSqlQuery migration(m_db);
     migration.exec("ALTER TABLE model ADD COLUMN source_model_path TEXT");
+    migration.exec("ALTER TABLE train_task ADD COLUMN result_dir TEXT");
     return true;
 }
 
@@ -105,12 +106,15 @@ bool DatabaseManager::addDetection(qint64 taskId, const QVariantMap &d, QString 
 }
 
 qint64 DatabaseManager::createTrainTask(const QString &datasetPath, const QString &parametersJson,
-                                        const QString &logPath, QString *error)
+                                        const QString &logPath, const QString &resultDir,
+                                        QString *error)
 {
     QSqlQuery q(m_db);
-    q.prepare("INSERT INTO train_task(status,parameters_json,log_path,started_at) VALUES('running',?,?,?)");
+    q.prepare("INSERT INTO train_task(status,parameters_json,log_path,result_dir,started_at) "
+              "VALUES('running',?,?,?,?)");
     q.addBindValue(parametersJson);
     q.addBindValue(logPath.isEmpty() ? datasetPath : logPath);
+    q.addBindValue(resultDir);
     q.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     if (!q.exec()) {
         if (error) *error = q.lastError().text();
@@ -120,15 +124,19 @@ qint64 DatabaseManager::createTrainTask(const QString &datasetPath, const QStrin
 }
 
 bool DatabaseManager::finishTrainTask(qint64 taskId, const QString &status,
-                                      const QVariantMap &metrics, QString *error)
+                                      const QVariantMap &metrics, const QString &resultDir,
+                                      QString *error)
 {
     QSqlQuery q(m_db);
-    q.prepare("UPDATE train_task SET status=?,precision=?,recall=?,map50=?,map5095=?,finished_at=? WHERE id=?");
+    q.prepare("UPDATE train_task SET status=?,precision=?,recall=?,map50=?,map5095=?,"
+              "result_dir=CASE WHEN ?='' THEN result_dir ELSE ? END,finished_at=? WHERE id=?");
     q.addBindValue(status);
     q.addBindValue(metrics.value("precision"));
     q.addBindValue(metrics.value("recall"));
     q.addBindValue(metrics.value("map50"));
     q.addBindValue(metrics.value("map5095"));
+    q.addBindValue(resultDir);
+    q.addBindValue(resultDir);
     q.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     q.addBindValue(taskId);
     if (q.exec()) return true;

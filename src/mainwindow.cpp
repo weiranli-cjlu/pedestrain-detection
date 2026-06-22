@@ -5,6 +5,7 @@
 
 #include <QComboBox>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
@@ -13,6 +14,7 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
+#include <QGridLayout>
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -23,6 +25,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScreen>
 #include <QSpinBox>
 #include <QStatusBar>
@@ -34,6 +37,7 @@
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QToolBar>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace {
@@ -42,6 +46,30 @@ QPushButton *button(const QString &text, const char *style = nullptr)
     auto *b = new QPushButton(text);
     if (style) b->setProperty("kind", style);
     return b;
+}
+
+QString fileSizeMb(qint64 bytes)
+{
+    return bytes > 0 ? QString::number(bytes / (1024.0 * 1024.0), 'f', 2) + " MB" : "-";
+}
+
+void configureHistoryTable(QTableWidget *table)
+{
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setWordWrap(false);
+    table->setTextElideMode(Qt::ElideNone);
+    table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table->horizontalHeader()->setMinimumSectionSize(72);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+}
+
+QTableWidgetItem *pathItem(const QString &path)
+{
+    auto *item = new QTableWidgetItem(path.isEmpty() ? "-" : QFileInfo(path).fileName());
+    item->setToolTip(path);
+    return item;
 }
 }
 
@@ -136,13 +164,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_paths(RuntimePa
     connect(&m_quantizeProcess, &ProcessManager::structuredResult,
             this, &MainWindow::handleModelResult);
     connect(&m_trainProcess, &ProcessManager::finished, this, [this](bool ok, int) {
-        const QString logPath = QDir(m_paths.runsDir()).filePath("latest.log");
-        QFile log(logPath);
+        QFile log(m_currentTrainLogPath);
         if (log.open(QIODevice::WriteOnly | QIODevice::Text))
             log.write(m_trainLogBuffer.toUtf8());
         if (!ok && m_currentTrainTaskId > 0) {
             QString error;
-            m_database.finishTrainTask(m_currentTrainTaskId, "failed", {}, &error);
+            m_database.finishTrainTask(
+                m_currentTrainTaskId, "failed", {}, m_currentTrainResultDir, &error);
         }
     });
     connect(&m_trainProcess, &ProcessManager::output, this, [this](const QString &text) {
@@ -350,15 +378,23 @@ QWidget *MainWindow::createTrainPage()
         }
         QDir().mkpath(m_paths.runsDir());
         m_trainLogBuffer.clear();
+        const QString runName = "train_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz");
+        m_currentTrainResultDir = QDir(m_paths.runsDir()).filePath(runName);
+        QDir().mkpath(m_currentTrainResultDir);
+        m_currentTrainLogPath = QDir(m_currentTrainResultDir).filePath("train.log");
         const QStringList args={"run","python",m_paths.scriptPath("train_yolo.py"),"--data",m_yamlPath->text(),"--model",model,
             "--epochs",QString::number(m_epochs->value()),"--batch",QString::number(m_batch->value()),"--imgsz",QString::number(m_imageSize->value()),
-            "--device",m_device->currentText(),"--project",m_paths.runsDir()};
+            "--device",m_device->currentText(),"--project",m_paths.runsDir(),"--name",runName};
         const QJsonObject parameters{{"data",m_yamlPath->text()},{"model",model},{"epochs",m_epochs->value()},
             {"batch",m_batch->value()},{"imgsz",m_imageSize->value()},{"device",m_device->currentText()}};
         QString databaseError;
         m_currentTrainTaskId = m_database.createTrainTask(
             m_yamlPath->text(), QString::fromUtf8(QJsonDocument(parameters).toJson(QJsonDocument::Compact)),
-            QDir(m_paths.runsDir()).filePath("latest.log"), &databaseError);
+            m_currentTrainLogPath, m_currentTrainResultDir, &databaseError);
+        if (m_currentTrainTaskId < 0) {
+            QMessageBox::warning(this, "训练记录创建失败", databaseError);
+            return;
+        }
         m_trainProcess.start("YOLO 训练",m_paths.uvProgram(),args,m_paths.projectRoot(),pythonEnvironment());
     });
     connect(stop,&QPushButton::clicked,&m_trainProcess,&ProcessManager::stop);
@@ -465,9 +501,11 @@ QWidget *MainWindow::createHistoryPage()
     auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
     auto *bar=new QHBoxLayout; bar->addWidget(new QLabel("<h2>训练、模型与推理历史</h2>")); bar->addStretch(); auto *refresh=button("刷新"); bar->addWidget(refresh); layout->addLayout(bar);
     auto *tabs = new QTabWidget;
-    m_history=new QTableWidget(0,6); m_history->setHorizontalHeaderLabels({"时间","图片","模型","结果图片","检测数","ID"}); m_history->horizontalHeader()->setStretchLastSection(true); layout->addWidget(m_history);
-    m_trainHistory=new QTableWidget(0,7); m_trainHistory->setHorizontalHeaderLabels({"开始时间","状态","Precision","Recall","mAP50","mAP50-95","ID"});
+    m_history=new QTableWidget(0,7); m_history->setHorizontalHeaderLabels({"时间","图片","模型","结果图片","检测数","ID","操作"}); layout->addWidget(m_history);
+    m_trainHistory=new QTableWidget(0,8); m_trainHistory->setHorizontalHeaderLabels({"开始时间","状态","Precision","Recall","mAP50","mAP50-95","ID","操作"});
     m_modelHistory=new QTableWidget(0,7); m_modelHistory->setHorizontalHeaderLabels({"时间","名称","格式","精度","路径","大小","ID"});
+    for (QTableWidget *table : {m_trainHistory, m_modelHistory, m_history})
+        configureHistoryTable(table);
     tabs->addTab(m_trainHistory,"训练记录"); tabs->addTab(m_modelHistory,"模型记录"); tabs->addTab(m_history,"推理记录");
     layout->removeWidget(m_history);
     layout->addWidget(tabs);
@@ -490,22 +528,181 @@ void MainWindow::refreshClasses()
 
 void MainWindow::refreshHistory()
 {
-    auto fill = [](QTableWidget *table, QSqlQuery &query, int columns) {
-        table->setRowCount(0);
-        while(query.next()) {
-            const int row=table->rowCount(); table->insertRow(row);
-            for(int c=0;c<columns;++c) table->setItem(row,c,new QTableWidgetItem(query.value(c).toString()));
-        }
-    };
+    m_history->setRowCount(0);
     QSqlQuery inference(m_database.database());
     inference.exec("SELECT t.created_at,t.image_path,t.model_path,t.result_path,COUNT(d.id),t.id FROM inference_task t LEFT JOIN detection d ON d.task_id=t.id GROUP BY t.id ORDER BY t.id DESC");
-    fill(m_history,inference,6);
+    while (inference.next()) {
+        const int row = m_history->rowCount();
+        m_history->insertRow(row);
+        m_history->setItem(row, 0, new QTableWidgetItem(inference.value(0).toString()));
+        m_history->setItem(row, 1, pathItem(inference.value(1).toString()));
+        m_history->setItem(row, 2, pathItem(inference.value(2).toString()));
+        m_history->setItem(row, 3, pathItem(inference.value(3).toString()));
+        m_history->setItem(row, 4, new QTableWidgetItem(inference.value(4).toString()));
+        const qint64 taskId = inference.value(5).toLongLong();
+        m_history->setItem(row, 5, new QTableWidgetItem(QString::number(taskId)));
+        auto *view = button("查看");
+        connect(view, &QPushButton::clicked, this, [this, taskId] { restoreInferenceResult(taskId); });
+        m_history->setCellWidget(row, 6, view);
+    }
+
+    m_trainHistory->setRowCount(0);
     QSqlQuery training(m_database.database());
     training.exec("SELECT started_at,status,precision,recall,map50,map5095,id FROM train_task ORDER BY id DESC");
-    fill(m_trainHistory,training,7);
+    while (training.next()) {
+        const int row = m_trainHistory->rowCount();
+        m_trainHistory->insertRow(row);
+        for (int column = 0; column < 7; ++column)
+            m_trainHistory->setItem(row, column, new QTableWidgetItem(training.value(column).toString()));
+        const qint64 taskId = training.value(6).toLongLong();
+        auto *view = button("查看");
+        connect(view, &QPushButton::clicked, this, [this, taskId] { openTrainResult(taskId); });
+        m_trainHistory->setCellWidget(row, 7, view);
+    }
+
+    m_modelHistory->setRowCount(0);
     QSqlQuery models(m_database.database());
     models.exec("SELECT created_at,name,format,precision_type,path,file_size,id FROM model ORDER BY id DESC");
-    fill(m_modelHistory,models,7);
+    while (models.next()) {
+        const int row = m_modelHistory->rowCount();
+        m_modelHistory->insertRow(row);
+        m_modelHistory->setItem(row, 0, new QTableWidgetItem(models.value(0).toString()));
+        auto *name = new QTableWidgetItem(models.value(1).toString());
+        name->setToolTip(models.value(4).toString());
+        m_modelHistory->setItem(row, 1, name);
+        m_modelHistory->setItem(row, 2, new QTableWidgetItem(models.value(2).toString()));
+        m_modelHistory->setItem(row, 3, new QTableWidgetItem(models.value(3).toString()));
+        m_modelHistory->setItem(row, 4, pathItem(models.value(4).toString()));
+        m_modelHistory->setItem(row, 5, new QTableWidgetItem(fileSizeMb(models.value(5).toLongLong())));
+        m_modelHistory->setItem(row, 6, new QTableWidgetItem(models.value(6).toString()));
+    }
+
+    for (QTableWidget *table : {m_trainHistory, m_modelHistory, m_history}) {
+        table->resizeColumnsToContents();
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    }
+    m_trainHistory->horizontalHeader()->setSectionResizeMode(7, QHeaderView::ResizeToContents);
+    m_history->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+    m_modelHistory->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+}
+
+void MainWindow::openTrainResult(qint64 taskId)
+{
+    QSqlQuery query(m_database.database());
+    query.prepare("SELECT result_dir FROM train_task WHERE id=?");
+    query.addBindValue(taskId);
+    if (!query.exec() || !query.next()) {
+        QMessageBox::warning(this, "无法查看", "找不到对应的训练记录。");
+        return;
+    }
+
+    QString resultDir = query.value(0).toString();
+    if (resultDir.isEmpty()) {
+        QSqlQuery model(m_database.database());
+        model.prepare("SELECT path FROM model WHERE train_task_id=? ORDER BY id LIMIT 1");
+        model.addBindValue(taskId);
+        if (model.exec() && model.next())
+            resultDir = QFileInfo(model.value(0).toString()).absoluteDir().absolutePath() + "/..";
+    }
+    resultDir = QDir::cleanPath(resultDir);
+    if (resultDir.isEmpty() || !QDir(resultDir).exists()) {
+        QMessageBox::warning(this, "训练结果不存在", "无法定位该次训练的结果目录。");
+        return;
+    }
+
+    const QStringList candidates = {
+        "results.png", "confusion_matrix.png", "confusion_matrix_normalized.png",
+        "BoxPR_curve.png", "BoxP_curve.png", "BoxR_curve.png", "BoxF1_curve.png",
+        "val_batch0_pred.jpg"
+    };
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QString("训练结果 · #%1").arg(taskId));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *bar = new QHBoxLayout;
+    auto *directoryLabel = new QLabel(resultDir);
+    directoryLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *openDirectory = button("打开结果目录");
+    bar->addWidget(directoryLabel, 1);
+    bar->addWidget(openDirectory);
+    layout->addLayout(bar);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    auto *content = new QWidget;
+    auto *grid = new QGridLayout(content);
+    int imageCount = 0;
+    for (const QString &name : candidates) {
+        const QString path = QDir(resultDir).filePath(name);
+        QImage image(path);
+        if (image.isNull()) continue;
+        auto *group = new QGroupBox(name);
+        auto *groupLayout = new QVBoxLayout(group);
+        auto *preview = new ImagePreview("无法加载图片");
+        preview->setMinimumHeight(240);
+        preview->setImage(image);
+        groupLayout->addWidget(preview);
+        connect(preview, &ImagePreview::activated, this,
+                [this, name, image] { openImageViewer(name, image); });
+        grid->addWidget(group, imageCount / 2, imageCount % 2);
+        ++imageCount;
+    }
+    if (imageCount == 0)
+        grid->addWidget(new QLabel("结果目录中没有找到可展示的常用图表。"), 0, 0);
+    scroll->setWidget(content);
+    layout->addWidget(scroll);
+    connect(openDirectory, &QPushButton::clicked, this, [resultDir] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(resultDir));
+    });
+    const QRect available = screen()->availableGeometry();
+    dialog->resize(qRound(available.width() * .85), qRound(available.height() * .85));
+    dialog->show();
+}
+
+void MainWindow::restoreInferenceResult(qint64 taskId)
+{
+    QSqlQuery task(m_database.database());
+    task.prepare("SELECT image_path,result_path,model_path FROM inference_task WHERE id=?");
+    task.addBindValue(taskId);
+    if (!task.exec() || !task.next()) {
+        QMessageBox::warning(this, "无法查看", "找不到对应的推理记录。");
+        return;
+    }
+
+    const QString imagePath = task.value(0).toString();
+    const QString resultPath = task.value(1).toString();
+    const QString modelPath = task.value(2).toString();
+    const QImage original(imagePath);
+    const QImage result(resultPath);
+    if (original.isNull() || result.isNull()) {
+        QStringList missing;
+        if (original.isNull()) missing << "原始图片：" + imagePath;
+        if (result.isNull()) missing << "结果图片：" + resultPath;
+        QMessageBox::warning(this, "结果文件缺失", missing.join("\n"));
+        return;
+    }
+
+    m_inferImage->setText(imagePath);
+    m_inferModel->setText(modelPath);
+    m_originalPreview->setImage(original);
+    m_resultPreview->setImage(result);
+    m_resultTable->setRowCount(0);
+    QSqlQuery detections(m_database.database());
+    detections.prepare("SELECT class_name,confidence,x,y,w,h FROM detection WHERE task_id=? ORDER BY id");
+    detections.addBindValue(taskId);
+    if (detections.exec()) {
+        while (detections.next()) {
+            const int row = m_resultTable->rowCount();
+            m_resultTable->insertRow(row);
+            for (int column = 0; column < 6; ++column)
+                m_resultTable->setItem(row, column,
+                    new QTableWidgetItem(column == 1
+                        ? QString::number(detections.value(column).toDouble(), 'f', 3)
+                        : detections.value(column).toString()));
+            m_resultTable->setItem(row, 6, new QTableWidgetItem(QFileInfo(modelPath).fileName()));
+        }
+    }
+    m_navigation->setCurrentRow(4);
+    appendLog(QString("已恢复推理记录 #%1").arg(taskId));
 }
 
 bool MainWindow::validatePythonTask(const QString &script, const QStringList &requiredPaths,
@@ -573,7 +770,11 @@ void MainWindow::handleTrainResult(const QJsonObject &result)
 {
     const QVariantMap metrics = result.toVariantMap();
     QString error;
-    m_database.finishTrainTask(m_currentTrainTaskId, result.value("status").toString("completed"), metrics, &error);
+    const QString resultDir = result.value("save_dir").toString(m_currentTrainResultDir);
+    m_currentTrainResultDir = resultDir;
+    m_currentTrainLogPath = QDir(resultDir).filePath("train.log");
+    m_database.finishTrainTask(m_currentTrainTaskId,
+        result.value("status").toString("completed"), metrics, resultDir, &error);
     for (const QString &key : {"best", "last"}) {
         const QString path = result.value(key).toString();
         if (path.isEmpty()) continue;

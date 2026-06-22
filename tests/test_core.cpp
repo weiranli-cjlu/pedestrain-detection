@@ -7,6 +7,7 @@
 
 #include <QFile>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <QSqlQuery>
 #include <QtTest>
 
@@ -40,6 +41,35 @@ private Q_SLOTS:
         QCOMPARE(query.value(0).toInt(), 1);
     }
 
+    void databaseMigrationAddsTrainingResultDirectory()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("legacy.db");
+        const QString connectionName = "legacy-" + QUuid::createUuid().toString();
+        {
+            QSqlDatabase legacy = QSqlDatabase::addDatabase("QSQLITE", connectionName);
+            legacy.setDatabaseName(path);
+            QVERIFY(legacy.open());
+            QSqlQuery query(legacy);
+            QVERIFY(query.exec(
+                "CREATE TABLE train_task(id INTEGER PRIMARY KEY, dataset_id INTEGER,"
+                "status TEXT NOT NULL,parameters_json TEXT,log_path TEXT,precision REAL,"
+                "recall REAL,map50 REAL,map5095 REAL,started_at TEXT,finished_at TEXT)"));
+            legacy.close();
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+
+        DatabaseManager db(path);
+        QString error;
+        QVERIFY2(db.initialize(&error), qPrintable(error));
+        QSqlQuery columns(db.database());
+        QVERIFY(columns.exec("PRAGMA table_info(train_task)"));
+        bool hasResultDir = false;
+        while (columns.next())
+            hasResultDir = hasResultDir || columns.value(1).toString() == "result_dir";
+        QVERIFY(hasResultDir);
+    }
+
     void runtimePathsFindRootFromBuildDirectories()
     {
         QTemporaryDir dir;
@@ -62,12 +92,21 @@ private Q_SLOTS:
         DatabaseManager db(dir.filePath("records.db"));
         QString error;
         QVERIFY2(db.initialize(&error), qPrintable(error));
-        const qint64 task = db.createTrainTask("dataset.yaml", "{}", "train.log", &error);
+        const QString resultDir = dir.filePath("runs/train_1");
+        const qint64 task = db.createTrainTask(
+            "dataset.yaml", "{}", "train.log", resultDir, &error);
         QVERIFY(task > 0);
-        QVERIFY(db.finishTrainTask(task, "completed", {{"map50", .8}}, &error));
+        QVERIFY(db.finishTrainTask(task, "completed", {{"map50", .8}}, resultDir, &error));
         const qint64 model = db.addModel(task, {{"name","best.pt"},{"format","pt"},
             {"precision","fp32"},{"path",dir.filePath("best.pt")},{"fileSize",42}}, &error);
         QVERIFY(model > 0);
+        QSqlQuery record(db.database());
+        record.prepare("SELECT result_dir,log_path FROM train_task WHERE id=?");
+        record.addBindValue(task);
+        QVERIFY(record.exec());
+        QVERIFY(record.next());
+        QCOMPARE(record.value(0).toString(), resultDir);
+        QCOMPARE(record.value(1).toString(), QString("train.log"));
     }
 
     void parsesStructuredProcessResult()

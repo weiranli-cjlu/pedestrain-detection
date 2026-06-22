@@ -18,9 +18,10 @@ public:
     qint64 createInferenceTask(const QString &imagePath, const QString &resultPath,
                                const QString &modelPath, QString *error = nullptr);
     qint64 createTrainTask(const QString &datasetPath, const QString &parametersJson,
-                           const QString &logPath, QString *error = nullptr);
+                           const QString &logPath, const QString &resultDir = {},
+                           QString *error = nullptr);
     bool finishTrainTask(qint64 taskId, const QString &status, const QVariantMap &metrics,
-                         QString *error = nullptr);
+                         const QString &resultDir = {}, QString *error = nullptr);
     qint64 addModel(qint64 trainTaskId, const QVariantMap &model, QString *error = nullptr);
     qint64 upsertDataset(const QString &name, const QString &rootDir, QString *error = nullptr);
     qint64 upsertImage(qint64 datasetId, const QString &path, int width, int height,
