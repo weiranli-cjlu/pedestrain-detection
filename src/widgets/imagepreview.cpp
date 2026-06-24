@@ -19,6 +19,13 @@ void ImagePreview::setImage(const QImage &image)
     updatePixmap();
 }
 
+void ImagePreview::setPlaceholder(const QString &placeholder)
+{
+    m_placeholder = placeholder;
+    if (m_image.isNull())
+        updatePixmap();
+}
+
 QImage ImagePreview::image() const
 {
     return m_image;

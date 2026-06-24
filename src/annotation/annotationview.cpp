@@ -12,10 +12,40 @@
 #include <QPen>
 #include <QScrollBar>
 #include <QWheelEvent>
+#include <QKeySequence>
+
+#include <algorithm>
+#include <functional>
 
 namespace {
 constexpr int ClassRole = Qt::UserRole + 1;
 constexpr qreal HandleSize = 8.0;
+constexpr int MaxUndoSteps = 100;
+
+bool sameRect(const QRectF &left, const QRectF &right)
+{
+    constexpr qreal epsilon = 0.000001;
+    return qAbs(left.x() - right.x()) < epsilon
+        && qAbs(left.y() - right.y()) < epsilon
+        && qAbs(left.width() - right.width()) < epsilon
+        && qAbs(left.height() - right.height()) < epsilon;
+}
+
+bool sameAnnotations(const QVector<YoloAnnotation> &left, const QVector<YoloAnnotation> &right)
+{
+    if (left.size() != right.size()) return false;
+    for (qsizetype i = 0; i < left.size(); ++i) {
+        if (left[i].classId != right[i].classId
+            || !sameRect(left[i].normalizedRect, right[i].normalizedRect))
+            return false;
+    }
+    return true;
+}
+
+QRectF itemSceneRect(const QGraphicsRectItem *item)
+{
+    return item->mapRectToScene(item->rect());
+}
 
 class ClassLabelItem final : public QGraphicsSimpleTextItem
 {
@@ -48,8 +78,10 @@ public:
 class ResizeRectItem final : public QGraphicsRectItem
 {
 public:
-    explicit ResizeRectItem(const QRectF &sceneRect, const QRectF &bounds)
-        : QGraphicsRectItem(0, 0, sceneRect.width(), sceneRect.height()), m_bounds(bounds)
+    explicit ResizeRectItem(const QRectF &sceneRect, const QRectF &bounds,
+                            std::function<void()> editFinished)
+        : QGraphicsRectItem(0, 0, sceneRect.width(), sceneRect.height()), m_bounds(bounds),
+          m_editFinished(std::move(editFinished))
     {
         setPos(sceneRect.topLeft());
         setAcceptHoverEvents(true);
@@ -89,7 +121,7 @@ protected:
         m_edges = edgesAt(event->pos());
         m_resizing = m_edges != Qt::Edges();
         m_pressScene = event->scenePos();
-        m_originalSceneRect = sceneBoundingRect();
+        m_originalSceneRect = itemSceneRect(this);
         QGraphicsRectItem::mousePressEvent(event);
     }
 
@@ -116,6 +148,8 @@ protected:
     {
         m_resizing = false;
         QGraphicsRectItem::mouseReleaseEvent(event);
+        if (!sameRect(m_originalSceneRect, itemSceneRect(this)) && m_editFinished)
+            m_editFinished();
     }
 
     QVariant itemChange(GraphicsItemChange change, const QVariant &value) override
@@ -147,6 +181,7 @@ private:
     QPointF m_pressScene;
     QRectF m_originalSceneRect;
     ClassLabelItem *m_label = nullptr;
+    std::function<void()> m_editFinished;
 };
 
 QString classLabel(int classId, const QStringList &classNames)
@@ -191,6 +226,7 @@ bool AnnotationView::loadImage(const QString &path, QString *error)
                       label.normalizedRect.width() * b.width(),
                       label.normalizedRect.height() * b.height()), label.classId);
     }
+    resetHistory();
     fitImage();
     Q_EMIT statusMessage(QString("%1 · %2 个标注框").arg(QFileInfo(path).fileName()).arg(labels.size()));
     return true;
@@ -204,7 +240,7 @@ bool AnnotationView::save(QString *error)
     for (QGraphicsItem *item : m_scene->items()) {
         auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
         if (!rect || rect == m_preview) continue;
-        const QRectF r = rect->sceneBoundingRect().intersected(bounds);
+        const QRectF r = itemSceneRect(rect).intersected(bounds);
         if (r.width() < 2 || r.height() < 2) continue;
         labels.append({rect->data(ClassRole).toInt(),
                        QRectF(r.x() / bounds.width(), r.y() / bounds.height(),
@@ -215,7 +251,12 @@ bool AnnotationView::save(QString *error)
 
 void AnnotationView::addBox(const QRectF &rect, int classId)
 {
-    auto *item = new ResizeRectItem(rect.normalized().intersected(imageBounds()), imageBounds());
+    auto *item = new ResizeRectItem(
+        rect.normalized().intersected(imageBounds()), imageBounds(),
+        [this] {
+            recordSnapshot();
+            Q_EMIT annotationChanged();
+        });
     m_scene->addItem(item);
     item->setPen(QPen(QColor("#40d9ff"), 2));
     item->setBrush(QColor(64, 217, 255, 35));
@@ -251,15 +292,55 @@ int AnnotationView::setSelectedClass(int classId)
             ++changed;
         }
     }
-    if (changed > 0) Q_EMIT annotationChanged();
+    if (changed > 0) {
+        recordSnapshot();
+        Q_EMIT annotationChanged();
+    }
     return selected;
 }
 
 void AnnotationView::deleteSelected()
 {
     const auto selected = m_scene->selectedItems();
-    for (QGraphicsItem *item : selected) if (item != m_imageItem) delete item;
-    if (!selected.isEmpty()) Q_EMIT annotationChanged();
+    int deleted = 0;
+    for (QGraphicsItem *item : selected) {
+        if (dynamic_cast<ResizeRectItem *>(item)) {
+            delete item;
+            ++deleted;
+        }
+    }
+    if (deleted > 0) {
+        recordSnapshot();
+        Q_EMIT annotationChanged();
+    }
+}
+
+void AnnotationView::undo()
+{
+    if (!canUndo()) return;
+    const bool oldCanUndo = canUndo();
+    const bool oldCanRedo = canRedo();
+    --m_historyIndex;
+    restoreSnapshot(m_history[m_historyIndex]);
+    emitHistoryAvailability(oldCanUndo, oldCanRedo);
+    Q_EMIT annotationChanged();
+}
+
+void AnnotationView::redo()
+{
+    if (!canRedo()) return;
+    const bool oldCanUndo = canUndo();
+    const bool oldCanRedo = canRedo();
+    ++m_historyIndex;
+    restoreSnapshot(m_history[m_historyIndex]);
+    emitHistoryAvailability(oldCanUndo, oldCanRedo);
+    Q_EMIT annotationChanged();
+}
+
+bool AnnotationView::canUndo() const { return m_historyIndex > 0; }
+bool AnnotationView::canRedo() const
+{
+    return m_historyIndex >= 0 && m_historyIndex + 1 < m_history.size();
 }
 
 void AnnotationView::fitImage()
@@ -285,14 +366,75 @@ QVector<YoloAnnotation> AnnotationView::annotations() const
     for (QGraphicsItem *item : m_scene->items()) {
         auto *rect = qgraphicsitem_cast<QGraphicsRectItem *>(item);
         if (!rect || rect == m_preview) continue;
-        const QRectF r = rect->sceneBoundingRect().intersected(bounds);
+        const QRectF r = itemSceneRect(rect).intersected(bounds);
         if (r.width() < 2 || r.height() < 2) continue;
         result.append({rect->data(ClassRole).toInt(),
                        QRectF(r.x() / bounds.width(), r.y() / bounds.height(),
                               r.width() / bounds.width(), r.height() / bounds.height())});
     }
+    std::sort(result.begin(), result.end(), [](const YoloAnnotation &left,
+                                                const YoloAnnotation &right) {
+        if (left.classId != right.classId) return left.classId < right.classId;
+        if (left.normalizedRect.x() != right.normalizedRect.x())
+            return left.normalizedRect.x() < right.normalizedRect.x();
+        if (left.normalizedRect.y() != right.normalizedRect.y())
+            return left.normalizedRect.y() < right.normalizedRect.y();
+        if (left.normalizedRect.width() != right.normalizedRect.width())
+            return left.normalizedRect.width() < right.normalizedRect.width();
+        return left.normalizedRect.height() < right.normalizedRect.height();
+    });
     return result;
 }
+
+void AnnotationView::recordSnapshot()
+{
+    if (m_restoringHistory || m_imagePath.isEmpty()) return;
+    const QVector<YoloAnnotation> snapshot = annotations();
+    if (m_historyIndex >= 0 && sameAnnotations(m_history[m_historyIndex], snapshot)) return;
+
+    const bool oldCanUndo = canUndo();
+    const bool oldCanRedo = canRedo();
+    if (m_historyIndex + 1 < m_history.size())
+        m_history.resize(m_historyIndex + 1);
+    m_history.append(snapshot);
+    if (m_history.size() > MaxUndoSteps + 1)
+        m_history.removeFirst();
+    m_historyIndex = m_history.size() - 1;
+    emitHistoryAvailability(oldCanUndo, oldCanRedo);
+}
+
+void AnnotationView::resetHistory()
+{
+    const bool oldCanUndo = canUndo();
+    const bool oldCanRedo = canRedo();
+    m_history = {annotations()};
+    m_historyIndex = 0;
+    emitHistoryAvailability(oldCanUndo, oldCanRedo);
+}
+
+void AnnotationView::restoreSnapshot(const QVector<YoloAnnotation> &snapshot)
+{
+    m_restoringHistory = true;
+    const auto items = m_scene->items();
+    for (QGraphicsItem *item : items)
+        if (dynamic_cast<ResizeRectItem *>(item)) delete item;
+
+    const QRectF bounds = imageBounds();
+    for (const YoloAnnotation &annotation : snapshot) {
+        const QRectF &rect = annotation.normalizedRect;
+        addBox(QRectF(rect.x() * bounds.width(), rect.y() * bounds.height(),
+                      rect.width() * bounds.width(), rect.height() * bounds.height()),
+               annotation.classId);
+    }
+    m_restoringHistory = false;
+}
+
+void AnnotationView::emitHistoryAvailability(bool oldCanUndo, bool oldCanRedo)
+{
+    if (oldCanUndo != canUndo()) Q_EMIT canUndoChanged(canUndo());
+    if (oldCanRedo != canRedo()) Q_EMIT canRedoChanged(canRedo());
+}
+
 QString AnnotationView::labelPath() const
 {
     const QFileInfo image(m_imagePath);
@@ -350,6 +492,7 @@ void AnnotationView::mouseReleaseEvent(QMouseEvent *event)
         delete m_preview; m_preview = nullptr; m_drawing = false;
         if (rect.width() >= 4 && rect.height() >= 4) {
             addBox(rect, m_currentClass);
+            recordSnapshot();
             Q_EMIT annotationChanged();
         }
         return;
@@ -359,6 +502,13 @@ void AnnotationView::mouseReleaseEvent(QMouseEvent *event)
 
 void AnnotationView::keyPressEvent(QKeyEvent *event)
 {
+    if (event->matches(QKeySequence::Undo)) { undo(); return; }
+    if (event->matches(QKeySequence::Redo)
+        || (event->key() == Qt::Key_Z
+            && event->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier))) {
+        redo();
+        return;
+    }
     if (event->key() == Qt::Key_Delete) { deleteSelected(); return; }
     QGraphicsView::keyPressEvent(event);
 }

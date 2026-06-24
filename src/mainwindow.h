@@ -45,6 +45,7 @@ private:
     QStringList classNames() const;
     void saveCurrentAnnotationsToDatabase();
     void handleTrainResult(const QJsonObject &result);
+    void refreshTrainResultImages(const QString &resultDir);
     void handleModelResult(const QJsonObject &result);
     void handlePythonInferenceResult(const QJsonObject &result);
     void runCppInference(const QImage &image);
@@ -86,6 +87,9 @@ private:
     QSpinBox *m_batch = nullptr;
     QSpinBox *m_imageSize = nullptr;
     QComboBox *m_device = nullptr;
+    ImagePreview *m_normalizedConfusionPreview = nullptr;
+    ImagePreview *m_f1CurvePreview = nullptr;
+    ImagePreview *m_prCurvePreview = nullptr;
 
     QLineEdit *m_ptPath = nullptr;
     QLineEdit *m_onnxPath = nullptr;

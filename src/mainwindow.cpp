@@ -11,6 +11,7 @@
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QFrame>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
@@ -29,6 +30,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScreen>
+#include <QShortcut>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QSplitter>
@@ -184,6 +186,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), m_paths(RuntimePa
             QString error;
             m_database.finishTrainTask(
                 m_currentTrainTaskId, "failed", {}, m_currentTrainResultDir, &error);
+            for (ImagePreview *preview : {
+                     m_normalizedConfusionPreview, m_f1CurvePreview, m_prCurvePreview}) {
+                preview->setPlaceholder("训练未成功完成，无可用图表");
+                preview->setImage({});
+            }
         }
     });
     connect(&m_trainProcess, &ProcessManager::output, this, [this](const QString &text) {
@@ -321,9 +328,15 @@ QWidget *MainWindow::createAnnotationPage()
     auto *tools = new QHBoxLayout;
     m_annotationClass = new QComboBox;
     auto *changeClass = button("修改选中类别");
+    auto *undo = button("撤销"), *redo = button("重做");
     auto *save = button("保存标注", "primary"), *remove = button("删除选中"), *fit = button("适应窗口"), *left = button("↶ 旋转"), *right = button("↷ 旋转");
+    undo->setShortcut(QKeySequence::Undo);
+    redo->setShortcut(QKeySequence::Redo);
+    auto *alternateRedo = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z), page);
+    undo->setEnabled(false);
+    redo->setEnabled(false);
     tools->addWidget(new QLabel("当前类别")); tools->addWidget(m_annotationClass);
-    tools->addWidget(changeClass); tools->addWidget(save); tools->addWidget(remove); tools->addWidget(fit); tools->addWidget(left); tools->addWidget(right); tools->addStretch();
+    tools->addWidget(changeClass); tools->addWidget(undo); tools->addWidget(redo); tools->addWidget(save); tools->addWidget(remove); tools->addWidget(fit); tools->addWidget(left); tools->addWidget(right); tools->addStretch();
     layout->addLayout(tools);
     auto *split = new QSplitter;
     m_annotationImages = new QListWidget;
@@ -354,6 +367,11 @@ QWidget *MainWindow::createAnnotationPage()
         else { saveCurrentAnnotationsToDatabase(); appendLog("标注已保存并同步到数据库"); }
     });
     connect(remove, &QPushButton::clicked, m_annotation, &AnnotationView::deleteSelected);
+    connect(undo, &QPushButton::clicked, m_annotation, &AnnotationView::undo);
+    connect(redo, &QPushButton::clicked, m_annotation, &AnnotationView::redo);
+    connect(alternateRedo, &QShortcut::activated, m_annotation, &AnnotationView::redo);
+    connect(m_annotation, &AnnotationView::canUndoChanged, undo, &QPushButton::setEnabled);
+    connect(m_annotation, &AnnotationView::canRedoChanged, redo, &QPushButton::setEnabled);
     connect(fit, &QPushButton::clicked, m_annotation, &AnnotationView::fitImage);
     connect(left, &QPushButton::clicked, this, [this]{ m_annotation->rotateImage(-90); });
     connect(right, &QPushButton::clicked, this, [this]{ m_annotation->rotateImage(90); });
@@ -365,7 +383,14 @@ QWidget *MainWindow::createAnnotationPage()
 
 QWidget *MainWindow::createTrainPage()
 {
-    auto *page = new QWidget; auto *layout = new QVBoxLayout(page);
+    auto *page = new QWidget;
+    auto *pageLayout = new QVBoxLayout(page);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *content = new QWidget;
+    auto *layout = new QVBoxLayout(content);
     layout->addWidget(new QLabel("<h2>YOLO 模型训练</h2><span style='color:#94a0b5'>Qt 使用 QProcess 调用 uv 管理的 Python 环境</span>"));
     layout->addWidget(pathRow("dataset.yaml", &m_yamlPath, false, "YAML (*.yaml *.yml)"));
     auto *formGroup = new QGroupBox("训练参数"); auto *form = new QFormLayout(formGroup);
@@ -380,9 +405,37 @@ QWidget *MainWindow::createTrainPage()
     m_device = new QComboBox; m_device->addItems({"cpu","0"});
     form->addRow("基础模型",m_modelPreset); form->addRow("自定义模型",customRow);
     form->addRow("Epochs",m_epochs); form->addRow("Batch",m_batch); form->addRow("输入尺寸",m_imageSize); form->addRow("设备",m_device);
-    layout->addWidget(formGroup); layout->addStretch();
+    layout->addWidget(formGroup);
     auto *buttons = new QHBoxLayout; auto *start=button("开始训练","primary"), *stop=button("停止训练");
     buttons->addStretch(); buttons->addWidget(start); buttons->addWidget(stop); layout->addLayout(buttons);
+
+    auto *resultsGroup = new QGroupBox("训练结果");
+    auto *resultsGrid = new QGridLayout(resultsGroup);
+    const auto addResultPreview = [this, resultsGrid](
+                                      const QString &title, ImagePreview **target,
+                                      int row, int column) {
+        auto *container = new QWidget;
+        auto *containerLayout = new QVBoxLayout(container);
+        containerLayout->setContentsMargins(0, 0, 0, 0);
+        containerLayout->addWidget(new QLabel(title));
+        *target = new ImagePreview("训练完成后显示");
+        (*target)->setMinimumHeight(260);
+        containerLayout->addWidget(*target);
+        resultsGrid->addWidget(container, row, column);
+        connect(*target, &ImagePreview::activated, this, [this, target, title] {
+            openImageViewer(title, (*target)->image());
+        });
+    };
+    addResultPreview("归一化混淆矩阵", &m_normalizedConfusionPreview, 0, 0);
+    addResultPreview("F1 曲线", &m_f1CurvePreview, 0, 1);
+    addResultPreview("PR 曲线", &m_prCurvePreview, 1, 0);
+    resultsGrid->setColumnStretch(0, 1);
+    resultsGrid->setColumnStretch(1, 1);
+    layout->addWidget(resultsGroup);
+    layout->addStretch();
+    scroll->setWidget(content);
+    pageLayout->addWidget(scroll);
+
     connect(m_modelPreset, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
         m_customModelPath->setEnabled(index == m_modelPreset->count() - 1);
     });
@@ -417,6 +470,11 @@ QWidget *MainWindow::createTrainPage()
         if (m_currentTrainTaskId < 0) {
             QMessageBox::warning(this, "训练记录创建失败", databaseError);
             return;
+        }
+        for (ImagePreview *preview : {
+                 m_normalizedConfusionPreview, m_f1CurvePreview, m_prCurvePreview}) {
+            preview->setPlaceholder("训练进行中，完成后显示");
+            preview->setImage({});
         }
         m_trainProcess.start("YOLO 训练",m_paths.uvProgram(),args,m_paths.projectRoot(),pythonEnvironment());
     });
@@ -972,6 +1030,31 @@ void MainWindow::handleTrainResult(const QJsonObject &result)
              {"fileSize",file.exists() ? file.size() : 0},{"inputSize",m_imageSize->value()}}, &error);
     }
     appendLog("训练指标与模型已写入数据库");
+    refreshTrainResultImages(resultDir);
+}
+
+void MainWindow::refreshTrainResultImages(const QString &resultDir)
+{
+    struct TrainingImage {
+        ImagePreview *preview;
+        const char *fileName;
+    };
+    const TrainingImage images[] = {
+        {m_normalizedConfusionPreview, "confusion_matrix_normalized.png"},
+        {m_f1CurvePreview, "BoxF1_curve.png"},
+        {m_prCurvePreview, "BoxPR_curve.png"},
+    };
+
+    for (const TrainingImage &item : images) {
+        const QString fileName = QString::fromLatin1(item.fileName);
+        const QImage image(QDir(resultDir).filePath(fileName));
+        if (image.isNull()) {
+            item.preview->setPlaceholder(QString("未找到或无法加载 %1").arg(fileName));
+            item.preview->setImage({});
+            continue;
+        }
+        item.preview->setImage(image);
+    }
 }
 
 void MainWindow::handleModelResult(const QJsonObject &result)

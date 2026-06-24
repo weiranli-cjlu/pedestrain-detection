@@ -134,7 +134,8 @@ Qt 6、OpenCV、Qt SQLite 插件、uv 和图形环境；Python 环境可在
 
 标注框左上角显示“类别编号 · 类别名称”。顶部类别下拉框用于设置新建框的
 类别；如需修改已有标注，先选中一个或多个框，再点击“修改选中类别”。
-滚轮缩放，中键拖动平移，Delete 删除选中标注。标注使用标准 YOLO
+滚轮缩放，中键拖动平移，Delete 删除选中标注。撤销与重做支持工具栏按钮，
+也可使用 Ctrl+Z 撤销、Ctrl+Shift+Z 或 Ctrl+Y 重做。标注使用标准 YOLO
 `class_id x_center y_center width height` 格式。
 
 ## Qt Creator 故障排查

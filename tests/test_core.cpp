@@ -266,6 +266,27 @@ private Q_SLOTS:
         QCOMPARE(preview.image(), image);
     }
 
+    void imagePreviewUpdatesEmptyState()
+    {
+        ImagePreview preview("初始提示");
+        preview.resize(300, 200);
+        preview.show();
+        QCOMPARE(preview.text(), QString("初始提示"));
+
+        preview.setPlaceholder("训练进行中");
+        QCOMPARE(preview.text(), QString("训练进行中"));
+
+        QImage image(100, 100, QImage::Format_RGB32);
+        image.fill(Qt::green);
+        preview.setImage(image);
+        QVERIFY(!preview.pixmap().isNull());
+
+        preview.setPlaceholder("结果图片缺失");
+        QVERIFY(!preview.pixmap().isNull());
+        preview.setImage({});
+        QCOMPARE(preview.text(), QString("结果图片缺失"));
+    }
+
     void annotationLabelsAndExplicitClassChange()
     {
         QTemporaryDir dir;
@@ -309,6 +330,136 @@ private Q_SLOTS:
         reloaded.setClassNames({"行人", "自行车"});
         QVERIFY2(reloaded.loadImage(imagePath, &error), qPrintable(error));
         QCOMPARE(reloaded.annotations().constFirst().classId, 1);
+    }
+
+    void annotationUndoRedoAndHistoryReset()
+    {
+        QTemporaryDir dir;
+        const QString firstPath = dir.filePath("first.png");
+        const QString secondPath = dir.filePath("second.png");
+        QImage image(200, 100, QImage::Format_RGB32);
+        image.fill(Qt::black);
+        QVERIFY(image.save(firstPath));
+        QVERIFY(image.save(secondPath));
+
+        QString error;
+        QVERIFY(DatasetManager::writeYolo(
+            dir.filePath("first.txt"), {{0, QRectF(.1, .1, .4, .5)}}, &error));
+
+        AnnotationView view;
+        view.setClassNames({"行人", "自行车"});
+        QVERIFY2(view.loadImage(firstPath, &error), qPrintable(error));
+        QVERIFY(!view.canUndo());
+        QVERIFY(!view.canRedo());
+
+        QSignalSpy changed(&view, &AnnotationView::annotationChanged);
+        QSignalSpy undoAvailability(&view, &AnnotationView::canUndoChanged);
+        QSignalSpy redoAvailability(&view, &AnnotationView::canRedoChanged);
+
+        auto boxes = view.scene()->items();
+        QGraphicsRectItem *box = nullptr;
+        for (QGraphicsItem *item : boxes)
+            if ((box = dynamic_cast<QGraphicsRectItem *>(item))) break;
+        QVERIFY(box);
+        box->setSelected(true);
+        QCOMPARE(view.setSelectedClass(1), 1);
+        QVERIFY(view.canUndo());
+        QVERIFY(!view.canRedo());
+        QCOMPARE(view.annotations().constFirst().classId, 1);
+
+        view.undo();
+        QCOMPARE(view.annotations().constFirst().classId, 0);
+        QVERIFY(!view.canUndo());
+        QVERIFY(view.canRedo());
+
+        view.redo();
+        QCOMPARE(view.annotations().constFirst().classId, 1);
+        QVERIFY(view.canUndo());
+        QVERIFY(!view.canRedo());
+
+        view.undo();
+        box = nullptr;
+        for (QGraphicsItem *item : view.scene()->items())
+            if ((box = dynamic_cast<QGraphicsRectItem *>(item))) break;
+        QVERIFY(box);
+        box->setSelected(true);
+        view.deleteSelected();
+        QCOMPARE(view.boxCount(), 0);
+        QVERIFY(!view.canRedo());
+        view.undo();
+        QCOMPARE(view.boxCount(), 1);
+
+        QVERIFY2(view.loadImage(secondPath, &error), qPrintable(error));
+        QCOMPARE(view.boxCount(), 0);
+        QVERIFY(!view.canUndo());
+        QVERIFY(!view.canRedo());
+        QVERIFY(changed.size() >= 5);
+        QVERIFY(!undoAvailability.isEmpty());
+        QVERIFY(!redoAvailability.isEmpty());
+    }
+
+    void annotationDrawingMoveAndResizeAreUndoable()
+    {
+        QTemporaryDir dir;
+        const QString imagePath = dir.filePath("sample.png");
+        QImage image(240, 160, QImage::Format_RGB32);
+        image.fill(Qt::black);
+        QVERIFY(image.save(imagePath));
+
+        AnnotationView view;
+        view.resize(600, 400);
+        view.show();
+        QString error;
+        QVERIFY2(view.loadImage(imagePath, &error), qPrintable(error));
+        QCoreApplication::processEvents();
+
+        const QPoint drawStart = view.mapFromScene(QPointF(30, 30));
+        const QPoint drawEnd = view.mapFromScene(QPointF(110, 100));
+        QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, drawStart);
+        QTest::mouseMove(view.viewport(), drawEnd, 20);
+        QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, drawEnd);
+        QCOMPARE(view.boxCount(), 1);
+        QVERIFY(view.canUndo());
+        view.undo();
+        QCOMPARE(view.boxCount(), 0);
+        view.redo();
+        QCOMPARE(view.boxCount(), 1);
+
+        QGraphicsRectItem *box = nullptr;
+        for (QGraphicsItem *item : view.scene()->items())
+            if ((box = dynamic_cast<QGraphicsRectItem *>(item))) break;
+        QVERIFY(box);
+        const QRectF beforeMove = view.annotations().constFirst().normalizedRect;
+        const QPoint moveStart = view.mapFromScene(box->sceneBoundingRect().center());
+        const QPoint moveEnd = view.mapFromScene(box->sceneBoundingRect().center() + QPointF(20, 10));
+        QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, moveStart);
+        QTest::mouseMove(view.viewport(), moveEnd, 20);
+        QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, moveEnd);
+        const QRectF afterMove = view.annotations().constFirst().normalizedRect;
+        QVERIFY(afterMove.topLeft() != beforeMove.topLeft());
+        view.undo();
+        QCOMPARE(view.annotations().constFirst().normalizedRect, beforeMove);
+        view.redo();
+        QCOMPARE(view.annotations().constFirst().normalizedRect, afterMove);
+
+        box = nullptr;
+        for (QGraphicsItem *item : view.scene()->items())
+            if ((box = dynamic_cast<QGraphicsRectItem *>(item))) break;
+        QVERIFY(box);
+        const QRectF beforeResize = view.annotations().constFirst().normalizedRect;
+        const QPointF resizeCorner = box->mapToScene(box->rect().bottomRight());
+        const QPoint resizeStart = view.mapFromScene(resizeCorner);
+        const QPoint resizeEnd = view.mapFromScene(
+            resizeCorner + QPointF(15, 10));
+        QTest::mousePress(view.viewport(), Qt::LeftButton, Qt::NoModifier, resizeStart);
+        QTest::mouseMove(view.viewport(), resizeEnd, 20);
+        QTest::mouseRelease(view.viewport(), Qt::LeftButton, Qt::NoModifier, resizeEnd);
+        const QRectF afterResize = view.annotations().constFirst().normalizedRect;
+        QVERIFY(afterResize.size() != beforeResize.size());
+        view.undo();
+        QCOMPARE(view.annotations().constFirst().normalizedRect, beforeResize);
+        view.redo();
+        QCOMPARE(view.annotations().constFirst().normalizedRect, afterResize);
     }
 };
 

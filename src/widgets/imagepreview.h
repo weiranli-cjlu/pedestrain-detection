@@ -11,6 +11,7 @@ public:
     explicit ImagePreview(const QString &placeholder, QWidget *parent = nullptr);
 
     void setImage(const QImage &image);
+    void setPlaceholder(const QString &placeholder);
     QImage image() const;
 
 Q_SIGNALS:

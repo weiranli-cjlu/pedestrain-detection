@@ -19,6 +19,10 @@ public:
     void setCurrentClass(int classId);
     int setSelectedClass(int classId);
     void deleteSelected();
+    void undo();
+    void redo();
+    bool canUndo() const;
+    bool canRedo() const;
     void fitImage();
     void rotateImage(qreal degrees);
     QString imagePath() const;
@@ -28,6 +32,8 @@ public:
 Q_SIGNALS:
     void annotationChanged();
     void statusMessage(const QString &message);
+    void canUndoChanged(bool available);
+    void canRedoChanged(bool available);
 
 protected:
     void wheelEvent(QWheelEvent *event) override;
@@ -38,6 +44,10 @@ protected:
 
 private:
     void addBox(const QRectF &rect, int classId);
+    void recordSnapshot();
+    void resetHistory();
+    void restoreSnapshot(const QVector<YoloAnnotation> &snapshot);
+    void emitHistoryAvailability(bool oldCanUndo, bool oldCanRedo);
     QString labelPath() const;
     QRectF imageBounds() const;
 
@@ -51,4 +61,7 @@ private:
     QPointF m_startScene;
     QPoint m_lastPan;
     QGraphicsRectItem *m_preview = nullptr;
+    QVector<QVector<YoloAnnotation>> m_history;
+    int m_historyIndex = -1;
+    bool m_restoringHistory = false;
 };
