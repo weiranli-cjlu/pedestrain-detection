@@ -1,4 +1,4 @@
-"""Static QDQ INT8 quantization using representative images."""
+"""Static QDQ quantization using representative images."""
 from __future__ import annotations
 
 import argparse
@@ -17,6 +17,31 @@ from onnxruntime.quantization import (
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
+QUANTIZATION_TYPES = {
+    "int8": (QuantType.QInt8, QuantType.QInt8),
+    "uint8": (QuantType.QUInt8, QuantType.QInt8),
+}
+
+
+def quantization_types(quant_type: str) -> tuple[QuantType, QuantType]:
+    return QUANTIZATION_TYPES[quant_type]
+
+
+def default_output_path(model: Path, quant_type: str) -> Path:
+    return model.with_name(f"{model.stem}_{quant_type}.onnx")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--calibration", required=True)
+    parser.add_argument("--output")
+    parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument(
+        "--quant-type", choices=QUANTIZATION_TYPES, default="int8",
+        help="int8 uses S8 activations/S8 weights; uint8 uses U8 activations/S8 weights",
+    )
+    return parser
 
 
 def letterbox(path: Path, size: int) -> np.ndarray:
@@ -55,34 +80,37 @@ class ImageReader(CalibrationDataReader):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--calibration", required=True)
-    parser.add_argument("--output")
-    parser.add_argument("--limit", type=int, default=100)
-    args = parser.parse_args()
+    args = build_parser().parse_args()
     model, calibration = Path(args.model), Path(args.calibration)
-    output = Path(args.output) if args.output else model.with_name(model.stem + "_int8.onnx")
+    output = (
+        Path(args.output) if args.output
+        else default_output_path(model, args.quant_type)
+    )
     if not model.is_file() or not calibration.is_dir():
         raise FileNotFoundError("model or calibration directory not found")
     reader = ImageReader(model, calibration, args.limit)
+    activation_type, weight_type = quantization_types(args.quant_type)
     quantize_static(
         str(model), str(output), reader,
         quant_format=QuantFormat.QDQ,
-        activation_type=QuantType.QInt8,
-        weight_type=QuantType.QInt8,
+        activation_type=activation_type,
+        weight_type=weight_type,
         per_channel=True,
     )
     source_metadata = model.with_suffix(model.suffix + ".json")
     output_metadata = output.with_suffix(output.suffix + ".json")
     if source_metadata.is_file():
         metadata = json.loads(source_metadata.read_text(encoding="utf-8"))
-        metadata["precision"] = "int8"
+        metadata["precision"] = args.quant_type
+        metadata["activation_type"] = activation_type.name
+        metadata["weight_type"] = weight_type.name
         metadata["source_model"] = str(model.resolve())
         output_metadata.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     print("QTYOLO_RESULT=" + json.dumps({
         "status": "completed", "path": str(output.resolve()),
-        "format": "onnx", "precision": "int8",
+        "format": "onnx", "precision": args.quant_type,
+        "activation_type": activation_type.name,
+        "weight_type": weight_type.name,
         "source_model": str(model.resolve()),
         "source_size": model.stat().st_size, "file_size": output.stat().st_size,
     }, ensure_ascii=False), flush=True)

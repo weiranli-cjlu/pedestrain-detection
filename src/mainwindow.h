@@ -94,6 +94,7 @@ private:
     QLineEdit *m_ptPath = nullptr;
     QLineEdit *m_onnxPath = nullptr;
     QLineEdit *m_calibrationDir = nullptr;
+    QComboBox *m_quantizationType = nullptr;
 
     QLineEdit *m_inferModel = nullptr;
     QLineEdit *m_inferImage = nullptr;

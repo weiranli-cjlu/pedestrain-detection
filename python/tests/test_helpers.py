@@ -22,6 +22,29 @@ def test_letterbox_shape(tmp_path: Path) -> None:
     assert letterbox(path, 640).shape == (1, 3, 640, 640)
 
 
+def test_quantization_type_mapping() -> None:
+    from onnxruntime.quantization import QuantType
+    from python.quantize_onnx import quantization_types
+
+    assert quantization_types("int8") == (QuantType.QInt8, QuantType.QInt8)
+    assert quantization_types("uint8") == (QuantType.QUInt8, QuantType.QInt8)
+
+
+def test_quantization_default_output_paths(tmp_path: Path) -> None:
+    from python.quantize_onnx import default_output_path
+
+    model = tmp_path / "model.onnx"
+    assert default_output_path(model, "int8") == tmp_path / "model_int8.onnx"
+    assert default_output_path(model, "uint8") == tmp_path / "model_uint8.onnx"
+
+
+def test_quantization_cli_defaults_to_int8() -> None:
+    from python.quantize_onnx import build_parser
+
+    args = build_parser().parse_args(["--model", "model.onnx", "--calibration", "images"])
+    assert args.quant_type == "int8"
+
+
 def test_python_inference_model_validation(tmp_path: Path) -> None:
     from python.infer_yolo import validate_model_path
 

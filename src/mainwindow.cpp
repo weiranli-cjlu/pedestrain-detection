@@ -485,11 +485,19 @@ QWidget *MainWindow::createTrainPage()
 QWidget *MainWindow::createQuantizePage()
 {
     auto *page=new QWidget; auto *layout=new QVBoxLayout(page);
-    layout->addWidget(new QLabel("<h2>ONNX 导出与 INT8 量化</h2>"));
+    layout->addWidget(new QLabel("<h2>ONNX 导出与模型量化</h2>"));
     layout->addWidget(pathRow("PyTorch 模型",&m_ptPath,false,"PyTorch (*.pt)"));
     layout->addWidget(pathRow("FP32 ONNX",&m_onnxPath,false,"ONNX (*.onnx)"));
     layout->addWidget(pathRow("校准图片目录",&m_calibrationDir,true));
-    auto *buttons=new QHBoxLayout; auto *exportButton=button("导出 ONNX","primary"), *quantizeButton=button("静态 INT8 量化"), *validate=button("验证模型");
+    auto *quantizationRow = new QHBoxLayout;
+    quantizationRow->addWidget(new QLabel("量化类别"));
+    m_quantizationType = new QComboBox;
+    m_quantizationType->addItem("INT8 (S8/S8)", "int8");
+    m_quantizationType->addItem("UINT8 (U8/S8)", "uint8");
+    quantizationRow->addWidget(m_quantizationType);
+    quantizationRow->addStretch();
+    layout->addLayout(quantizationRow);
+    auto *buttons=new QHBoxLayout; auto *exportButton=button("导出 ONNX","primary"), *quantizeButton=button("静态量化"), *validate=button("验证模型");
     buttons->addWidget(exportButton); buttons->addWidget(quantizeButton); buttons->addWidget(validate); buttons->addStretch(); layout->addLayout(buttons); layout->addStretch();
     connect(exportButton,&QPushButton::clicked,this,[this]{
         QString error;
@@ -499,7 +507,8 @@ QWidget *MainWindow::createQuantizePage()
     connect(quantizeButton,&QPushButton::clicked,this,[this]{
         QString error;
         if (!validatePythonTask("quantize_onnx.py", {m_onnxPath->text(),m_calibrationDir->text()}, &error)) { QMessageBox::warning(this,"无法量化",error); return; }
-        m_quantizeProcess.start("INT8 量化",m_paths.uvProgram(),{"run","python",m_paths.scriptPath("quantize_onnx.py"),"--model",m_onnxPath->text(),"--calibration",m_calibrationDir->text()},m_paths.projectRoot(),pythonEnvironment());
+        const QString quantType = m_quantizationType->currentData().toString();
+        m_quantizeProcess.start(quantType.toUpper()+" 量化",m_paths.uvProgram(),{"run","python",m_paths.scriptPath("quantize_onnx.py"),"--model",m_onnxPath->text(),"--calibration",m_calibrationDir->text(),"--quant-type",quantType},m_paths.projectRoot(),pythonEnvironment());
     });
     connect(validate,&QPushButton::clicked,this,[this]{
         QString error;
@@ -1067,12 +1076,13 @@ void MainWindow::handleModelResult(const QJsonObject &result)
     }
     const QString precision = result.value("precision").toString();
     if (precision == "fp32") m_onnxPath->setText(path);
+    const bool quantized = precision == "int8" || precision == "uint8";
     QString error;
     const QFileInfo file(path);
     m_database.addModel(-1,
         {{"name",file.fileName()},{"format",result.value("format").toString("onnx")},
          {"precision",precision.isEmpty() ? "validated" : precision},{"path",file.absoluteFilePath()},
-         {"sourcePath",precision == "int8" ? result.value("source_model").toString(m_onnxPath->text()) : m_ptPath->text()},
+         {"sourcePath",quantized ? result.value("source_model").toString(m_onnxPath->text()) : m_ptPath->text()},
          {"inputSize",result.value("input_size").toInt(m_imageSize->value())},
          {"fileSize",result.value("file_size").toVariant()}}, &error);
     if (!error.isEmpty()) appendLog("模型登记失败：" + error);
